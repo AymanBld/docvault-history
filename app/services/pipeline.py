@@ -7,7 +7,6 @@ import mimetypes
 import threading
 from pathlib import Path
 
-import pymupdf as fitz
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,6 +18,12 @@ from ..models import Counter, DocSource, DocStatus, Document, Tenant, utcnow
 
 from .antivirus import scan_bytes
 from .text_utils import safe_filename
+
+from .tenant_config import validate_config
+
+from .ocr import OCRError, detect_language
+
+from .ocr import extract_text
 
 
 ALLOWED_TYPES = {"application/pdf"}
@@ -60,6 +65,10 @@ def staging_path(doc: Document) -> Path:
     folder = get_settings().staging_dir / doc.tenant_id
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"{doc.id}.bin"
+
+
+def tenant_config(tenant: Tenant) -> dict:
+    return validate_config(None, tenant.config or {})
 
 
 def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
@@ -140,13 +149,27 @@ def process_document_job(tenant_id: str, document_id: str) -> None:
 
 def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     doc = get_document(db, tenant_id, document_id)
+    tenant = db.get(Tenant, tenant_id)
+    config = tenant_config(tenant)
+
     try:
-        with fitz.open(stream=read_file(doc), filetype="pdf") as pdf:
-            doc.page_count = len(pdf)
-        doc.status = DocStatus.A_VALIDER.value
-        doc.error = None
-    except (AgentError, ValueError, RuntimeError) as exc:
+        content = read_file(doc, verify=True)
+        result = extract_text(content, config["langues_ocr"])
+    except (OCRError, AgentError) as exc:
+        message = getattr(exc, "message", None) or str(exc)
         doc.status = DocStatus.ERREUR.value
-        doc.error = getattr(exc, "message", None) or str(exc)
+        doc.error = message
+        db.commit()
+        return doc
+
+    doc.ocr_text = result.text
+    doc.ocr_method = result.method
+    doc.ocr_confidence = result.confidence
+    doc.ocr_langs = result.langs
+    doc.page_count = result.page_count
+    doc.language = detect_language(result.text)
+    doc.error = None
+
+    doc.status = DocStatus.A_VALIDER.value
     db.commit()
     return doc
