@@ -378,6 +378,8 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     twin = _probable_duplicate(db, doc)
     doc.duplicate_of = twin.id if twin else None
 
+    _link_with_bus_invoice(db, doc)
+
     if doc.category == "facture" and doc.direction == "achat" and config["workflow_approbation"]:
         doc.workflow_status = Workflow.A_APPROUVER.value
 
@@ -400,6 +402,23 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
             db.commit()
 
     return doc
+
+
+def _link_with_bus_invoice(db: Session, doc: Document) -> None:
+    """Rapproche une facture scannee de la facture recue du noyau portant le meme numero."""
+    if doc.category != "facture" or not doc.doc_number:
+        return
+    twin = db.execute(select(Document).where(
+        Document.tenant_id == doc.tenant_id, Document.source == DocSource.BUS.value,
+        Document.doc_number == doc.doc_number, Document.id != doc.id,
+    )).scalars().first()
+    if twin is None:
+        return
+    doc.related_document_id = twin.id
+    twin.related_document_id = doc.id
+    statut = (twin.fields or {}).get("statut_paiement")
+    if statut:
+        doc.fields = {**doc.fields, "statut_paiement": statut}
 
 
 # ---------------------------------------------------------------------------
