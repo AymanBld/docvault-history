@@ -39,7 +39,8 @@ from ..models import (
     BusObject, ClassifierStat, Comment, Counter, DocSource, DocStatus, Document, ShareLink, Tenant,
     Workflow, utcnow,
 )
-from . import learning
+from ..security import tenant_api_key
+from . import learning, noyau_client
 from .antivirus import scan_bytes
 from .classifier import CATEGORIES, category_label, classify
 from .extractor import extract_fields
@@ -401,6 +402,7 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
             doc.error = f"Archivage differe : {exc.message}"
             db.commit()
 
+    _post_processing_alerts(db, tenant, doc, config)
     return doc
 
 
@@ -419,6 +421,38 @@ def _link_with_bus_invoice(db: Session, doc: Document) -> None:
     statut = (twin.fields or {}).get("statut_paiement")
     if statut:
         doc.fields = {**doc.fields, "statut_paiement": statut}
+
+
+def send_alert(db: Session, tenant: Tenant, doc: Document | None, event_type: str, severity: str, data: dict) -> None:
+    noyau_client.send_event(tenant.id, tenant_api_key(tenant), event_type, severity, data)
+    if doc is not None:  # memoire des alertes envoyees : une seule alerte par document et par type
+        doc.alerts_sent = sorted(set(doc.alerts_sent or []) | {event_type})
+
+
+def _post_processing_alerts(db: Session, tenant: Tenant, doc: Document, config: dict) -> None:
+    if not config["alertes_actives"]:
+        return
+    alerts: list[tuple[str, str, dict]] = []
+    base = {"document_id": doc.id, "reference": doc.reference, "categorie": doc.category}
+    if doc.status == DocStatus.A_VALIDER.value:
+        alerts.append(("document_a_valider", "info", base))
+    if doc.duplicate_of:
+        alerts.append(("doublon_probable", "low", base))
+    checks = doc.checks or {}
+    if doc.category == "facture" and checks.get("applicable") and (checks.get("missing") or checks.get("blocking")):
+        alerts.append(("facture_non_conforme", "low", {**base, "mentions_manquantes": len(checks.get("missing") or []),
+                                                       "incoherences": checks.get("blocking") or []}))
+    if doc.expiry_date and doc.category == "contrat":
+        days = (doc.expiry_date - date.today()).days
+        if days < 0:
+            alerts.append(("contrat_expire", "medium", {**base, "date_fin": doc.expiry_date.isoformat()}))
+        elif days <= config["delai_alerte_contrat_jours"]:
+            alerts.append(("contrat_expire_bientot", "medium",
+                           {**base, "date_fin": doc.expiry_date.isoformat(), "jours_restants": days}))
+    for event_type, severity, data in alerts:
+        send_alert(db, tenant, doc, event_type, severity, data)
+    if alerts:
+        db.commit()
 
 
 # ---------------------------------------------------------------------------
