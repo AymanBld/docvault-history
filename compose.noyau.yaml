@@ -1,0 +1,12 @@
+services:
+  docvault:
+    networks:
+      default:
+      noyau:
+        aliases:
+          - docvault-agent
+
+networks:
+  noyau:
+    external: true
+    name: ${NOYAU_NETWORK:?Renseigner NOYAU_NETWORK dans .env}

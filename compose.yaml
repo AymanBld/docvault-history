@@ -1,0 +1,90 @@
+name: docvault
+
+services:
+  secrets:
+    image: python:3.12-slim
+    command: ["python", "/init_secrets.py"]
+    volumes:
+      - ./scripts/init_secrets.py:/init_secrets.py:ro
+      - agent-config:/run/agent
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: docvault
+      POSTGRES_PASSWORD_FILE: /run/agent/db-password
+      POSTGRES_DB: docvault
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - agent-config:/run/agent:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U docvault -d docvault"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  nextcloud:
+    image: nextcloud:29-apache
+    environment:
+      SQLITE_DATABASE: nextcloud
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD_FILE: /run/agent/nextcloud-password
+      NEXTCLOUD_TRUSTED_DOMAINS: "localhost 127.0.0.1 nextcloud"
+    ports:
+      - "127.0.0.1:${NEXTCLOUD_PORT:-8081}:80"
+    volumes:
+      - nextcloud:/var/www/html
+      - agent-config:/run/agent:ro
+    healthcheck:
+      test: ["CMD", "php", "-r", 'exit(empty(json_decode(@file_get_contents("http://localhost/status.php"), true)["installed"]));']
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  clamav:
+    image: clamav/clamav:stable
+    volumes:
+      - clamav:/var/lib/clamav
+    restart: unless-stopped
+
+  docvault:
+    build: .
+    environment:
+      NOYAU_URL: ${NOYAU_URL:-http://host.docker.internal:8000}
+      DOCVAULT_CALLBACK_URL: ${DOCVAULT_CALLBACK_URL:-http://localhost:${DOCVAULT_PORT:-8090}}
+      DATABASE_URL: postgresql+psycopg2://docvault@postgres:5432/docvault
+      PGPASSFILE: /run/agent/pgpass
+      NEXTCLOUD_URL: http://nextcloud
+      NEXTCLOUD_PUBLIC_URL: http://localhost:${NEXTCLOUD_PORT:-8081}
+      NEXTCLOUD_USER: admin
+      NEXTCLOUD_PASSWORD_FILE: /run/agent/nextcloud-password
+      CLAMAV_HOST: clamav
+      PUBLIC_URL: ${DOCVAULT_PUBLIC_URL:-http://localhost:${DOCVAULT_PORT:-8090}}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${DOCVAULT_BIND_ADDRESS:-127.0.0.1}:${DOCVAULT_PORT:-8090}:8090"
+    volumes:
+      - docvault:/data
+      - agent-config:/run/agent:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nextcloud:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  agent-config:
+  pgdata:
+  nextcloud:
+  clamav:
+  docvault:
