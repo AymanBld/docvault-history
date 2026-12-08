@@ -22,7 +22,7 @@ from ..services.tenant_config import validate_config
 from ..services.storage import StorageError, get_storage, tenant_prefix
 from ..services.exports import documents_csv
 from ..services import lifecycle, sharing
-from ..services.search import SearchQuery, document_detail, document_summary, search_documents, snippet
+from ..services.search import SearchQuery, document_detail, document_summary, normalize, search_documents, snippet
 
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
 MAX_FILES_PER_UPLOAD = 20
@@ -373,3 +373,34 @@ def bulk(body: dict = Body(...), ctx: TenantContext = Depends(require_tenant), d
             db.rollback()
             errors.append({"id": document_id, "erreur": exc.message})
     return ok({"traites": done, "erreurs": errors})
+
+
+@router.patch("/documents/{document_id}")
+def patch_document(document_id: str, body: dict = Body(...), ctx: TenantContext = Depends(require_tenant),
+                   db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    incoming = body.get("metadonnees")
+    if incoming is not None and not isinstance(incoming, dict):
+        raise AgentError("'metadonnees' doit etre un objet", 422)
+    category = body.get("categorie")
+    if category is not None and (not isinstance(category, str) or not category or len(category) > 32):
+        raise AgentError("Categorie invalide", 422)
+
+    current = dict(doc.fields or {})
+    changes = {}
+    for name, value in (incoming or {}).items():
+        if current.get(name) != value:
+            changes[name] = {"avant": current.get(name), "apres": value}
+            current[name] = value
+    if category is not None and category != doc.category:
+        changes["categorie"] = {"avant": doc.category, "apres": category}
+        doc.category = category
+    if changes:
+        doc.fields = current
+        doc.search_text = normalize(" ".join([doc.filename, doc.ocr_text or "", *(str(value) for value in current.values()),
+                                               *(doc.tags or [])]))
+        doc.metadata_history = (doc.metadata_history or []) + [{
+            "date": utcnow().isoformat(), "acteur": ctx.user_label or ctx.actor, "changements": changes,
+        }]
+        db.commit()
+    return ok(document_detail(doc))

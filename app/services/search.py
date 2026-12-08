@@ -214,6 +214,7 @@ def document_detail(doc: Document) -> dict:
     data.update({
         "type_mime": doc.mime_type, "sha256": doc.sha256, "langue": doc.language,
         "metadonnees": doc.fields or {}, "controles": doc.checks or {},
+        "historique_metadonnees": doc.metadata_history or [],
         "classification": doc.classification_details or {},
         "ocr": {"methode": doc.ocr_method, "confiance": doc.ocr_confidence, "langues": doc.ocr_langs,
                 "texte": doc.ocr_text, "version_cherchable": bool(doc.ocr_pdf_path)},
