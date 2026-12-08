@@ -1,0 +1,144 @@
+"""First tenant-scoped endpoints for PDF deposits and retrieval."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from threading import Lock
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi.responses import Response
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ..config import get_settings
+from ..database import get_db
+from ..envelope import AgentError, ok
+from ..models import Counter, DocStatus, Document, utcnow
+from ..security import TenantContext, require_tenant
+from ..services.search import SearchQuery, document_detail, document_summary, search_documents
+
+router = APIRouter(prefix="/api/v1", tags=["Documents"])
+MAX_FILES_PER_UPLOAD = 20
+_reference_lock = Lock()
+
+
+def _doc(db: Session, ctx: TenantContext, document_id: str) -> Document:
+    doc = db.scalar(select(Document).where(Document.tenant_id == ctx.id, Document.id == document_id))
+    if doc is None:
+        raise AgentError("Document introuvable", 404)
+    return doc
+
+
+def _staging_path(doc: Document) -> Path:
+    root = get_settings().staging_dir.resolve()
+    target = (root / doc.tenant_id / f"{doc.id}.bin").resolve()
+    if root not in target.parents:
+        raise AgentError("Chemin de depot invalide", 400)
+    return target
+
+
+def _reference(db: Session, tenant_id: str) -> str:
+    year = utcnow().year
+    counter = db.scalar(select(Counter).where(Counter.tenant_id == tenant_id, Counter.year == year).with_for_update())
+    if counter is None:
+        counter = Counter(tenant_id=tenant_id, year=year, value=0)
+        db.add(counter)
+    counter.value += 1
+    return f"DCV-{year}-{counter.value:06d}"
+
+
+def _ingest(db: Session, ctx: TenantContext, filename: str, content: bytes, tags: list[str]) -> Document:
+    if not content.startswith(b"%PDF-"):
+        raise AgentError("Seuls les fichiers PDF sont acceptes", 400)
+    if len(content) > get_settings().max_upload_bytes:
+        raise AgentError("Fichier trop volumineux", 413)
+    digest = hashlib.sha256(content).hexdigest()
+    filename = (filename.replace("\\", "/").split("/")[-1] or "document.pdf")[:255]
+    with _reference_lock:
+        if db.scalar(select(Document.id).where(Document.tenant_id == ctx.id, Document.sha256 == digest)):
+            raise AgentError("Document deja depose", 409)
+        doc = Document(
+            tenant_id=ctx.id, reference=_reference(db, ctx.id), filename=filename,
+            mime_type="application/pdf", size_bytes=len(content), sha256=digest,
+            status=DocStatus.A_VALIDER.value, tags=tags, search_text=filename.lower(),
+        )
+        db.add(doc)
+        target = None
+        try:
+            db.flush()
+            target = _staging_path(doc)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _staging_path(doc).write_bytes(content)
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            if target is not None:
+                target.unlink(missing_ok=True)
+            raise AgentError("Conflit lors du depot", 409) from exc
+        except OSError as exc:
+            db.rollback()
+            if target is not None:
+                target.unlink(missing_ok=True)
+            raise AgentError("Impossible de conserver le fichier", 503) from exc
+    return doc
+
+
+@router.post("/documents")
+async def upload_documents(
+    files: list[UploadFile] = File(...),
+    etiquettes: str = Form(""),
+    ctx: TenantContext = Depends(require_tenant),
+    db: Session = Depends(get_db),
+):
+    if len(files) > MAX_FILES_PER_UPLOAD:
+        raise AgentError(f"{MAX_FILES_PER_UPLOAD} fichiers maximum par depot", 400)
+    tags = [tag.strip() for tag in etiquettes.split(",") if tag.strip()]
+    accepted, rejected = [], []
+    for upload in files:
+        content = await upload.read(get_settings().max_upload_bytes + 1)
+        try:
+            accepted.append(document_summary(_ingest(db, ctx, upload.filename or "document.pdf", content, tags)))
+        except AgentError as exc:
+            db.rollback()
+            rejected.append({"fichier": upload.filename, "erreur": exc.message})
+    if not accepted and rejected:
+        raise AgentError(rejected[0]["erreur"], 400, {"acceptes": [], "refuses": rejected})
+    return ok({"acceptes": accepted, "refuses": rejected})
+
+
+def build_query(params: dict) -> SearchQuery:
+    return SearchQuery(page=max(1, int(params.get("page") or 1)),
+                       par_page=max(1, min(int(params.get("par_page") or 20), 200)))
+
+
+@router.get("/documents")
+def list_documents(request: Request, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    params = dict(request.query_params)
+    for key in ("page", "par_page"):
+        if key in params and (not params[key].isdigit() or int(params[key]) < 1):
+            raise AgentError(f"Parametre '{key}' invalide", 422)
+    result = search_documents(db, ctx.id, build_query(params))
+    result["items"] = [document_summary(doc) for doc in result["items"]]
+    return ok(result)
+
+
+@router.get("/documents/{document_id}")
+def get_document(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    return ok(document_detail(_doc(db, ctx, document_id)))
+
+
+@router.get("/documents/{document_id}/file")
+def download(document_id: str, inline: bool = False, ctx: TenantContext = Depends(require_tenant),
+             db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    try:
+        content = _staging_path(doc).read_bytes()
+    except OSError as exc:
+        raise AgentError("Fichier introuvable", 404) from exc
+    disposition = "inline" if inline else "attachment"
+    return Response(content, media_type=doc.mime_type, headers={
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(doc.filename)}",
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
