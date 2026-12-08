@@ -1,7 +1,19 @@
+# Socle web (memes versions que le noyau pour la coherence de la plateforme)
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
-httpx==0.27.2
 sqlalchemy==2.0.35
 psycopg2-binary==2.9.9
+httpx==0.27.2
+python-multipart==0.0.9
+jinja2==3.1.4
+itsdangerous==2.2.0
+# Migrations de schema et chiffrement des secrets au repos
 alembic>=1.13,<2
 cryptography>=42
+# Lecture PDF / OCR (le binaire tesseract est installe par le Dockerfile)
+pymupdf>=1.24.3,<3
+pytesseract==0.3.13
+pillow>=10.4
+numpy>=1.26
+# Exports Excel
+openpyxl>=3.1,<4
