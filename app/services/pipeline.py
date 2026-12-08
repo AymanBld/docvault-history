@@ -25,6 +25,8 @@ from .ocr import OCRError, detect_language
 
 from .ocr import extract_text
 
+from .classifier import classify
+
 
 ALLOWED_TYPES = {"application/pdf"}
 _reference_lock = threading.Lock()
@@ -168,6 +170,13 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     doc.ocr_langs = result.langs
     doc.page_count = result.page_count
     doc.language = detect_language(result.text)
+    classification = classify(result.text, doc.filename)
+    doc.category = classification.category
+    doc.subcategory = classification.subcategory
+    doc.confidence = classification.confidence
+    doc.classification_details = {
+        **classification.as_dict(), "avertissements": result.warnings,
+    }
     doc.error = None
 
     doc.status = DocStatus.A_VALIDER.value
