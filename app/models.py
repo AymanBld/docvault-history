@@ -134,8 +134,6 @@ class Document(Base):
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     direction: Mapped[str | None] = mapped_column(String(8), nullable=True)  # achat | vente (factures)
 
-    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-
     # Archivage
     storage_backend: Mapped[str | None] = mapped_column(String(16), nullable=True)
     storage_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -148,12 +146,11 @@ class Document(Base):
     superseded_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     tags: Mapped[list] = mapped_column(JSON, default=list)
     workflow_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    payment_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
     legal_hold: Mapped[bool] = mapped_column(Boolean, default=False)
     retention_until: Mapped[date | None] = mapped_column(Date, nullable=True)
     phash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     duplicate_of: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    alerts_sent: Mapped[list] = mapped_column(JSON, default=list)
+    alerts_sent: Mapped[list] = mapped_column(JSON, default=list)  # alertes deja envoyees au noyau (une fois par type)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
@@ -231,18 +228,3 @@ class ClassifierStat(Base):
     doc_count: Mapped[int] = mapped_column(Integer, default=0)
     token_counts: Mapped[dict] = mapped_column(JSON, default=dict)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0)
-
-
-class AuditLog(Base):
-    """Journal des operations effectuees pour une entreprise."""
-    __tablename__ = "audit_logs"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), ForeignKey("tenants.id", ondelete="CASCADE"))
-    document_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    action: Mapped[str] = mapped_column(String(48))
-    actor: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    details: Mapped[dict] = mapped_column(JSON, default=dict)
-    prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
