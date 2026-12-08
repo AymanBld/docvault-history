@@ -56,3 +56,16 @@ def test_reject_invalid_and_duplicate_uploads(staged_documents):
         pipeline.ingest_upload(db, tenant, "copie.pdf", content, "application/pdf", "test")
     assert duplicate.value.status_code == 409
     assert duplicate.value.data["document_id"] == first.id
+
+
+def test_recognizes_native_text_and_falls_back_to_ocr(staged_documents, monkeypatch):
+    from app.services import ocr
+
+    db, tenant = staged_documents
+    native = pipeline.ingest_upload(db, tenant, "facture.pdf", make_text_pdf(INVOICE_TEXT), "application/pdf", "test")
+    assert pipeline.process_document(db, tenant.id, native.id).ocr_method == "natif"
+    assert "FAC-2026-0145" in native.ocr_text
+    monkeypatch.setattr(ocr, "_ocr_image", lambda *_: (CONTRACT_TEXT, 91.0))
+    scanned = pipeline.ingest_upload(db, tenant, "contrat.pdf", make_scanned_pdf(CONTRACT_TEXT), "application/pdf", "test")
+    assert pipeline.process_document(db, tenant.id, scanned.id).ocr_method == "ocr"
+    assert "BENALI" in scanned.ocr_text
