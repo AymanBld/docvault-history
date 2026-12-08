@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import date
 from pathlib import Path
 from threading import Lock
 from urllib.parse import quote
@@ -18,7 +19,8 @@ from ..envelope import AgentError, ok
 from ..models import Counter, DocStatus, Document, utcnow
 from ..security import TenantContext, require_tenant
 from ..services.storage import StorageError, get_storage, tenant_prefix
-from ..services.search import SearchQuery, document_detail, document_summary, search_documents
+from ..services.exports import documents_csv
+from ..services.search import SearchQuery, document_detail, document_summary, search_documents, snippet
 
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
 MAX_FILES_PER_UPLOAD = 20
@@ -110,8 +112,30 @@ async def upload_documents(
 
 
 def build_query(params: dict) -> SearchQuery:
-    return SearchQuery(page=max(1, int(params.get("page") or 1)),
-                       par_page=max(1, min(int(params.get("par_page") or 20), 200)))
+    def _f(v):
+        try:
+            return float(str(v).replace(" ", "").replace(",", ".")) if v not in (None, "") else None
+        except ValueError:
+            return None
+
+    def _d(v):
+        try:
+            return date.fromisoformat(v) if v else None
+        except (TypeError, ValueError):
+            return None
+
+    return SearchQuery(
+        q=params.get("q") or None, categorie=params.get("categorie") or None, statut=params.get("statut") or None,
+        source=params.get("source") or None, date_min=_d(params.get("date_min")), date_max=_d(params.get("date_max")),
+        montant_min=_f(params.get("montant_min")), montant_max=_f(params.get("montant_max")),
+        tiers=params.get("tiers") or None, nif=params.get("nif") or None, numero=params.get("numero") or None,
+        sens=params.get("sens") or None,
+        etiquette=params.get("etiquette") or None, workflow=params.get("circuit") or None,
+        doublons=params.get("doublons") in ("1", "true", "on"), expire=params.get("expire") in ("1", "true", "on"),
+        toutes_versions=params.get("versions") in ("1", "true", "on"), tri=params.get("tri") or "recent",
+        page=max(1, int(params.get("page") or 1)), par_page=max(1, min(int(params.get("par_page") or 20), 200)),
+        intelligent=params.get("intelligent", "1") not in ("0", "false"),
+    )
 
 
 @router.get("/documents")
@@ -121,8 +145,22 @@ def list_documents(request: Request, ctx: TenantContext = Depends(require_tenant
         if key in params and (not params[key].isdigit() or int(params[key]) < 1):
             raise AgentError(f"Parametre '{key}' invalide", 422)
     result = search_documents(db, ctx.id, build_query(params))
-    result["items"] = [document_summary(doc) for doc in result["items"]]
+    items = []
+    for d in result["items"]:
+        summary = document_summary(d)
+        summary["extrait"] = snippet(d.ocr_text, result["termes"])
+        items.append(summary)
+    result["items"] = items
     return ok(result)
+
+
+@router.get("/documents/export.csv")
+def export_documents(request: Request, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    query = build_query({**request.query_params, "par_page": "200", "page": "1"})
+    result = search_documents(db, ctx.id, query)
+    return Response(documents_csv(result["items"]), media_type="text/csv", headers={
+        "Content-Disposition": 'attachment; filename="documents.csv"', "Cache-Control": "private, no-store",
+    })
 
 
 @router.get("/documents/{document_id}")
