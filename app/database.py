@@ -89,6 +89,23 @@ def init_db() -> None:
             connection.commit()
             if violations:
                 raise RuntimeError(f"Migration : {len(violations)} violation(s) de cles etrangeres")
+    _migrate_plaintext_keys()
+
+
+def _migrate_plaintext_keys() -> None:
+    """Chiffre les cles API stockees en clair par la v1 (empreinte + chiffrement, puis effacement)."""
+    from .crypto import encrypt, hash_secret
+    from .models import Tenant
+
+    with SessionLocal() as db:
+        legacy = db.query(Tenant).filter(Tenant.api_key.is_not(None), Tenant.api_key != "").all()
+        for tenant in legacy:
+            tenant.api_key_hash = hash_secret(tenant.api_key)
+            tenant.api_key_enc = encrypt(tenant.api_key)
+            tenant.api_key = None
+        if legacy:
+            db.commit()
+            log.info("%d cle(s) API chiffree(s)", len(legacy))
 
 
 def get_db() -> Iterator[Session]:

@@ -1,9 +1,11 @@
 """
-Modele de donnees de l'agent DocVault (schema v1).
+Modele de donnees de l'agent DocVault (schema v2).
 
 Regles d'integrite appliquees au niveau du schema :
   * chaque ligne porte un tenant_id (isolation stricte, index systematique) ;
   * un meme fichier (empreinte SHA-256) ne peut etre archive qu'une fois par tenant ;
+  * la reference lisible DCV-AAAA-NNNNNN est unique par tenant ;
+  * un objet du bus n'existe qu'une fois par tenant, type et external_id.
 
 Les evolutions de schema passent par les migrations Alembic (app/migrations).
 """
@@ -50,16 +52,29 @@ class DocSource(str, enum.Enum):
     SCISSION = "scission"  # issu du decoupage d'un PDF multi-documents
 
 
+class Workflow(str, enum.Enum):
+    A_APPROUVER = "a_approuver"
+    APPROUVEE = "approuvee"
+    BON_A_PAYER = "bon_a_payer"
+    PAYEE = "payee"
+    REJETEE = "rejetee"
+
+
 class Tenant(Base):
     """Une entreprise ayant active l'agent (identifiant = company_id du noyau)."""
     __tablename__ = "tenants"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    api_key: Mapped[str] = mapped_column(String(255), index=True)
+    # v1 : cle en clair (videe a la migration). v2 : empreinte + version chiffree.
+    api_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    api_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
+    secrets_enc: Mapped[dict] = mapped_column(JSON, default=dict)  # secrets chiffres (IMAP...)
     state: Mapped[str] = mapped_column(String(16), default=TenantState.RUNNING.value)
     activated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    last_scheduler_run: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     documents: Mapped[list["Document"]] = relationship(
         back_populates="tenant", cascade="all, delete-orphan", passive_deletes=True
@@ -107,6 +122,8 @@ class Document(Base):
     checks: Mapped[dict] = mapped_column(JSON, default=dict)       # controles de conformite
     search_text: Mapped[str | None] = mapped_column(Text, nullable=True)  # texte normalise pour la recherche
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    language: Mapped[str | None] = mapped_column(String(8), nullable=True)  # fr | ar | mixte
+    processing_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # Index denormalises pour la recherche multicritere (< 1 s)
     doc_number: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
@@ -115,6 +132,9 @@ class Document(Base):
     amount_ttc: Mapped[float | None] = mapped_column(Numeric(16, 2), nullable=True)
     nif: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    direction: Mapped[str | None] = mapped_column(String(8), nullable=True)  # achat | vente (factures)
+
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     # Archivage
     storage_backend: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -122,6 +142,17 @@ class Document(Base):
     ocr_pdf_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     related_document_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
+    # Cycle de vie, collaboration
+    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)  # racine des versions
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    superseded_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    workflow_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    payment_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    legal_hold: Mapped[bool] = mapped_column(Boolean, default=False)
+    retention_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    phash: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    duplicate_of: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
@@ -147,6 +178,60 @@ class Counter(Base):
     value: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class Comment(Base):
+    __tablename__ = "comments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str] = mapped_column(String(36), index=True)
+    author: Mapped[str] = mapped_column(String(80))
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ShareLink(Base):
+    """Lien de telechargement temporaire (jeton stocke sous forme d'empreinte)."""
+    __tablename__ = "share_links"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(64), ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str] = mapped_column(String(36), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    password_hash: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    max_downloads: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    downloads: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+
+class BusObject(Base):
+    """Objets du bus consommes en reference (commande, expedition) pour le rapprochement."""
+    __tablename__ = "bus_objects"
+    __table_args__ = (UniqueConstraint("tenant_id", "object_type", "external_id", name="uq_bus_object"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    object_type: Mapped[str] = mapped_column(String(32))
+    external_id: Mapped[str] = mapped_column(String(128))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ClassifierStat(Base):
+    """Statistiques d'apprentissage (Bayes naif) par tenant et par categorie."""
+    __tablename__ = "classifier_stats"
+
+    tenant_id: Mapped[str] = mapped_column(String(64), ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True)
+    category: Mapped[str] = mapped_column(String(32), primary_key=True)
+    doc_count: Mapped[int] = mapped_column(Integer, default=0)
+    token_counts: Mapped[dict] = mapped_column(JSON, default=dict)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class AuditLog(Base):
     """Journal des operations effectuees pour une entreprise."""
     __tablename__ = "audit_logs"
@@ -157,4 +242,6 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(48))
     actor: Mapped[str | None] = mapped_column(String(32), nullable=True)
     details: Mapped[dict] = mapped_column(JSON, default=dict)
+    prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
