@@ -34,13 +34,18 @@ from ..security import (
     ROLE_ADMIN, ROLE_LABELS, ROLE_USER, TenantContext, current_ui_admin, current_ui_tenant, get_active_tenant,
     open_admin_session, open_tenant_session,
 )
-from ..services import lifecycle, pipeline, sharing
+from ..services import analytics, lifecycle, pipeline, sharing
 from ..services.amounts import amount_to_words_dzd, format_dzd
+from ..services.bus import matching_for
+from ..services.charts import column_chart
 from ..services.classifier import CATEGORIES, category_label
 from ..services.lifecycle import WORKFLOW_LABELS
 from ..services.noyau_client import login_with_noyau
-from ..services.search import search_documents, snippet
+from ..services.search import search_documents, snippet, statistics
 from ..services.storage import get_storage
+from ..services.tenant_config import CONFIG_SCHEMA, UI_GROUPS
+from .admin import overview
+from .contract import components
 from .documents import build_query
 
 router = APIRouter(prefix="/ui", include_in_schema=False)
@@ -185,7 +190,7 @@ templates.env.globals.update({
     "CATEGORIES": CATEGORIES, "STATUS_LABELS": STATUS_LABELS, "FIELD_LABELS": FIELD_LABELS,
     "WORKFLOW_LABELS": WORKFLOW_LABELS, "SOURCE_LABELS": SOURCE_LABELS,
     "MONEY_FIELDS": MONEY_FIELDS, "ROLE_LABELS": ROLE_LABELS, "today": date.today, "grouped_fields": _grouped_fields,
-    "app_version": get_settings().agent_version,
+    "app_version": get_settings().agent_version, "column_chart": column_chart,
 })
 
 
@@ -306,8 +311,21 @@ def set_language(code: str, request: Request):
 
 @router.get("", response_class=HTMLResponse)
 def dashboard(request: Request, db: Session = Depends(get_db)):
-    _guard(request, db)
-    return RedirectResponse("/ui/documents", status_code=303)
+    ctx = _guard(request, db)
+    config = pipeline.tenant_config(ctx.tenant)
+    stats = statistics(db, ctx.id)
+    q = build_query({"par_page": "8"})
+    recent = search_documents(db, ctx.id, q)["items"]
+    to_validate = search_documents(db, ctx.id, build_query({"statut": "a_valider", "par_page": "6"}))
+    onboarding = [
+        ("Compléter le profil de l'entreprise", bool(config["raison_sociale"] or config["nif_entreprise"]), "/ui/parametres"),
+        ("Importer un premier document", stats["total"] > 0, "/ui/importer"),
+        ("Valider un document proposé", stats["par_statut"]["archive"] > 0, "/ui/documents?statut=a_valider"),
+    ]
+    return _render(request, "dashboard.html", ctx, active="dashboard", stats=stats, recent=recent,
+                   to_validate=to_validate, config=config, onboarding=onboarding,
+                   expiring=pipeline.contracts_expiring(db, ctx.id, config["delai_alerte_contrat_jours"])[:6],
+                   series=analytics.monthly_series(db, ctx.id, 6), components=components())
 
 
 @router.get("/importer", response_class=HTMLResponse)
@@ -354,12 +372,16 @@ def document_page(document_id: str, request: Request, db: Session = Depends(get_
                    duplicate=_safe(doc.duplicate_of), versions=versions if len(versions) > 1 else [],
                    comments=lifecycle.list_comments(db, ctx.id, doc.id),
                    shares=sharing.list_links(db, ctx.id, doc.id), share_status=sharing.link_status,
-                   location=location,
+                   matching=matching_for(db, doc), location=location,
                    config=pipeline.tenant_config(ctx.tenant))
 
 
 
-
+@router.get("/parametres", response_class=HTMLResponse)
+def settings_page(request: Request, db: Session = Depends(get_db)):
+    ctx = _guard(request, db)
+    return _render(request, "settings.html", ctx, active="settings", config=pipeline.tenant_config(ctx.tenant),
+                   schema=CONFIG_SCHEMA, groups=UI_GROUPS)
 
 
 
@@ -368,7 +390,7 @@ def document_page(document_id: str, request: Request, db: Session = Depends(get_
 # ---------------------------------------------------------------------------
 
 @router.get("/admin", response_class=HTMLResponse)
-def admin_page(request: Request):
+def admin_page(request: Request, db: Session = Depends(get_db)):
     if current_ui_admin(request) is None:
         return RedirectResponse("/ui/connexion", status_code=303)
-    return _render(request, "admin.html")
+    return _render(request, "admin.html", None, active="admin", data=overview(db))

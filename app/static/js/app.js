@@ -107,6 +107,10 @@
 
     initPalette();
     initShortcuts();
+    initCharts();
+    if ("serviceWorker" in navigator && location.pathname.startsWith("/ui")) {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+    }
   }
 
   function toggleTheme() {
@@ -166,7 +170,7 @@
 
   function initShortcuts() {
     let pendingG = 0;
-    const routes = { i: "/ui/importer", l: "/ui/documents" };
+    const routes = { d: "/ui", i: "/ui/importer", l: "/ui/documents" };
     document.addEventListener("keydown", (e) => {
       const tag = (e.target.tagName || "").toLowerCase();
       const typing = ["input", "textarea", "select"].includes(tag) || e.target.isContentEditable;
@@ -176,6 +180,43 @@
       else if (e.key === "?") { const d = $("#shortcuts"); if (d) d.showModal(); }
       else if (e.key.toLowerCase() === "g") { pendingG = Date.now(); }
       else if (pendingG && Date.now() - pendingG < 1200 && routes[e.key.toLowerCase()]) { window.location.href = routes[e.key.toLowerCase()]; pendingG = 0; }
+    });
+  }
+
+  // ------------------------------------------------------------- Graphiques
+  function initCharts() {
+    $$("[data-chart]").forEach((chart) => {
+      const svg = $("svg", chart), tip = $(".chart-tip", chart);
+      const unit = chart.dataset.unit;
+      const show = (hit) => {
+        let values = [];
+        try { values = JSON.parse(hit.dataset.values || "[]"); } catch { values = []; }
+        tip.replaceChildren();
+        const title = document.createElement("div"); title.className = "t"; title.textContent = hit.dataset.label; tip.appendChild(title);
+        values.forEach((v) => {
+          const row = document.createElement("div"); row.className = "r";
+          const name = document.createElement("span"); const key = document.createElement("i");
+          key.style.background = `var(--series-${v.classe === "s2" ? 2 : 1})`;
+          name.append(key, document.createTextNode(v.nom));
+          const val = document.createElement("b"); val.textContent = unit === "DA" ? money(v.valeur) : String(v.valeur);
+          row.append(name, val); tip.appendChild(row);
+        });
+        const box = svg.getBoundingClientRect(), vb = svg.viewBox.baseVal;
+        const scale = box.width / vb.width;
+        const cx = parseFloat(hit.dataset.cx);
+        tip.style.display = "block";
+        let left = cx * scale + 14;
+        if (left + tip.offsetWidth > box.width) left = cx * scale - tip.offsetWidth - 14;
+        tip.style.left = `${Math.max(0, left)}px`; tip.style.top = "8px";
+        $$(".colbar", chart).forEach((b) => b.classList.remove("hover"));
+      };
+      const hide = () => { tip.style.display = "none"; };
+      $$(".hit", chart).forEach((hit) => {
+        hit.addEventListener("pointerenter", () => show(hit));
+        hit.addEventListener("focus", () => show(hit));
+        hit.addEventListener("blur", hide);
+      });
+      svg.addEventListener("pointerleave", hide);
     });
   }
 
@@ -593,12 +634,43 @@
     }
   }
 
+  // ----------------------------------------------------------- Paramètres
+  function initSettings() {
+    const form = $("#settings-form");
+    if (!form || form.dataset.readonly === "true") return;
+    form.addEventListener("submit", (e) => { e.preventDefault(); busy($("button[type=submit]", form), async () => {
+      const body = {};
+      $$("input", form).forEach((el) => {
+        if (!el.name) return;
+        if (el.type === "checkbox") body[el.name] = el.checked;
+        else if (el.dataset.type === "integer") body[el.name] = parseInt(el.value, 10);
+        else if (el.dataset.type === "number") body[el.name] = parseFloat(el.value);
+        else body[el.name] = el.value;
+      });
+      const saved = await api("PUT", "/api/v1/settings", body);
+      const nif = form.elements.namedItem("nif_entreprise");
+      if (nif && nif.value === body.nif_entreprise) nif.value = saved.valeurs.nif_entreprise;
+      toast(T("Enregistré"), "success");
+    })(); });
+  }
+
+
+  function initAdmin() {
+    $$("[data-admin-action]").forEach((btn) => btn.addEventListener("click", busy(btn, async () => {
+      const r = await api("POST", `/api/v1/admin/${btn.dataset.adminAction}`);
+      toast(r.remis_en_file !== undefined ? `${r.remis_en_file} document(s) remis en file` : "Tâches exécutées", "success");
+      setTimeout(() => location.reload(), 900);
+    })));
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     initGlobal();
     initUpload();
     initBulk();
     initLiveUpdates();
     initDocument();
+    initSettings();
     
+    initAdmin();
   });
 })();

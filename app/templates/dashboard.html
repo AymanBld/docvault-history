@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% from "partials/macros.html" import doc_table, category_chip, status_badge, empty_state with context %}
+{% from "partials/charts.html" import columns with context %}
+{% block title %}{{ t("Tableau de bord") }}{% endblock %}
+{% block content %}
+<div class="hero">
+  <div>
+    <h1>{{ t("Bonjour") }}{% if config.raison_sociale %}, {{ config.raison_sociale }}{% endif %}</h1>
+    <p class="muted">{{ t("Voici l'état de votre archive aujourd'hui,") }} {{ today() | date_fr }}.</p>
+  </div>
+  <div class="health">
+    {% set c = components %}
+    <span class="health-item {{ 'ok' if c.ocr.ok else 'ko' }}" title="{{ c.ocr.detail }}"><i></i>OCR</span>
+    <span class="health-item {{ 'ok' if c.stockage.ok else 'ko' }}" title="{{ c.stockage.detail }}"><i></i>{{ 'Nextcloud' if 'Nextcloud' in c.stockage.detail else t('Stockage local') }}</span>
+    <span class="health-item {{ 'ok' if c.antivirus.ok else ('off' if c.antivirus.ok is none else 'ko') }}" title="{{ c.antivirus.detail }}"><i></i>{{ t("Antivirus") }}</span>
+    <span class="health-item {{ 'ok' if c.pdfa.ok else 'off' }}" title="{{ c.pdfa.detail }}"><i></i>PDF/A</span>
+  </div>
+</div>
+
+{% set done_count = onboarding | selectattr(1) | list | length %}
+{% if done_count < onboarding | length %}
+<section class="card">
+  <div class="card-head"><div><h2>{{ t("Bien démarrer") }}</h2><p class="sub">{{ t("Trois étapes pour bien démarrer.") }}</p></div>
+    <span class="muted small">{{ done_count }}/{{ onboarding | length }}</span></div>
+  <div class="onboarding">
+    {% for label, done, href in onboarding %}
+    <a href="{{ href }}" class="{{ 'done' if done }}"><span class="step">{% if done %}✓{% else %}{{ loop.index }}{% endif %}</span>{{ t(label) }}</a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+<section class="kpis section">
+  <a class="kpi" href="/ui/documents">
+    <span class="kpi-top">{{ t("Documents") }}<span class="kpi-icon"><svg><use href="#i-folder"/></svg></span></span>
+    <span class="kpi-value">{{ stats.total }}</span><span class="kpi-foot">{{ stats.volume_octets | filesize }} {{ t("archivés") }}</span>
+  </a>
+  <a class="kpi kpi-warning" href="/ui/documents?statut=a_valider">
+    <span class="kpi-top">{{ t("À valider") }}<span class="kpi-icon"><svg><use href="#i-edit"/></svg></span></span>
+    <span class="kpi-value">{{ stats.par_statut.a_valider }}</span><span class="kpi-foot">{{ t("en attente de votre contrôle") }}</span>
+  </a>
+  <a class="kpi kpi-success" href="/ui/documents?statut=archive">
+    <span class="kpi-top">{{ t("Archivés") }}<span class="kpi-icon"><svg><use href="#i-cloud"/></svg></span></span>
+    <span class="kpi-value">{{ stats.par_statut.archive }}</span><span class="kpi-foot">{{ t("intégrité vérifiée") }}</span>
+  </a>
+  <a class="kpi kpi-violet" href="/ui/documents?source=bus">
+    <span class="kpi-top">{{ t("Agent de facturation") }}<span class="kpi-icon"><svg><use href="#i-receipt"/></svg></span></span>
+    <span class="kpi-value">{{ stats.recus_du_bus }}</span><span class="kpi-foot">{{ t("factures reçues du noyau") }}</span>
+  </a>
+  <div class="kpi">
+    <span class="kpi-top">{{ t("Confiance moyenne") }}<span class="kpi-icon"><svg><use href="#i-sparkle"/></svg></span></span>
+    <span class="kpi-value">{{ stats.confiance_moyenne | pct if stats.confiance_moyenne else '-' }}</span>
+    <span class="kpi-foot">{{ t("classement automatique") }}</span>
+  </div>
+</section>
+
+<div class="grid grid-2-1">
+  <section class="card card-flush">
+    <div class="card-head"><h2>{{ t("Derniers documents") }}</h2><a href="/ui/documents" class="btn btn-ghost btn-sm">{{ t("Tout voir") }} <svg class="flip-rtl"><use href="#i-arrow-right"/></svg></a></div>
+    {% if recent %}{{ doc_table(recent, compact=True) }}
+    {% else %}{{ empty_state('upload', t("Aucun document pour l'instant"), t("Importez un PDF, un scan ou une photo : DocVault s'occupe du reste."), '/ui/importer', t("Importer un premier document")) }}{% endif %}
+  </section>
+
+  <div class="side-panels">
+    <section class="card">
+      <div class="card-head"><div><h2>{{ t("Documents importés") }}</h2><p class="sub">{{ t("6 derniers mois") }}</p></div></div>
+      {{ columns(column_chart(series.labels, series.documents, 360, 170), t("Documents importés"), '') }}
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>{{ t("Répartition par catégorie") }}</h2></div>
+      {% if stats.par_categorie %}
+      {% set maxv = stats.par_categorie.values() | max %}
+      <ul class="bars">
+        {% for code, n in stats.par_categorie.items() | sort(attribute='1', reverse=True) %}
+        <li><a href="/ui/documents?categorie={{ code }}">{{ category_chip(code) }}</a>
+          <span class="bar"><span class="bar-fill w-{{ ((n / maxv * 20) | round(0) | int) * 5 }}"></span></span><strong>{{ n }}</strong></li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="muted">{{ t("Les catégories apparaîtront après vos premiers imports.") }}</p>{% endif %}
+    </section>
+  </div>
+</div>
+
+<div class="grid grid-2 section">
+  <section class="card">
+    <div class="card-head"><h2>{{ t("À valider") }}</h2><span class="badge badge-warning">{{ to_validate.total }}</span></div>
+    <ul class="list">
+      {% for d in to_validate['items'] %}
+      <li><a href="/ui/documents/{{ d.id }}"><span class="meta"><strong>{{ d.doc_number or d.filename }}</strong><small>{{ t(CATEGORIES.get(d.category or 'autre').label) }} · {{ d.reference }}</small></span>
+        {% if d.duplicate_of %}<span class="badge badge-warning">{{ t("Doublon ?") }}</span>{% elif d.error %}<span class="badge badge-warning">{{ t("Différé") }}</span>{% else %}{{ status_badge(d.status) }}{% endif %}</a></li>
+      {% else %}<li class="muted">{{ t("Rien à valider. Tout est à jour.") }}</li>{% endfor %}
+    </ul>
+  </section>
+
+
+  <section class="card">
+    <div class="card-head"><h2>{{ t("Contrats à échéance") }}</h2><span class="badge badge-neutral">{{ expiring | length }}</span></div>
+    <ul class="list">
+      {% for d in expiring %}
+      {% set days = (d.expiry_date - today()).days %}
+      <li><a href="/ui/documents/{{ d.id }}"><span class="meta"><strong>{{ d.fields.get('intitule') or d.doc_number or d.filename }}</strong><small>{{ d.counterparty or '' }}</small></span>
+        <span class="badge {{ 'badge-danger' if days < 0 else 'badge-warning' }}"><svg><use href="#i-clock"/></svg>{{ t('Expiré') if days < 0 else 'J-' ~ days }}</span></a></li>
+      {% else %}<li class="muted">{{ t("Aucun contrat n'arrive à échéance.") }}</li>{% endfor %}
+    </ul>
+  </section>
+</div>
+
+{% endblock %}

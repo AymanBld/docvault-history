@@ -1,8 +1,62 @@
 {% extends "base.html" %}
-{% block title %}{{ t("Administrateur") }}{% endblock %}
+{% block title %}{{ t("Administration de la plateforme") }}{% endblock %}
 {% block layout %}
-<main class="content">
-  <div class="page-head"><div><h1>{{ t("Administrateur") }}</h1><p>{{ admin.label }}</p></div>
-    <a class="btn btn-secondary" href="/ui/deconnexion">{{ t("Déconnexion") }}</a></div>
-</main>
+<div class="main">
+  <header class="topbar">
+    <a class="brand" href="/ui/admin"><span class="brand-mark"><svg><use href="#i-logo"/></svg></span>
+      <span class="brand-text"><strong>DocVault</strong><small>{{ t("Supervision de l'agent") }}</small></span></a>
+    <div class="topbar-actions">
+      <span class="badge badge-violet"><svg><use href="#i-shield"/></svg>{{ admin.label }}</span>
+      <button class="icon-btn" type="button" data-toggle-theme aria-label="{{ t('Thème') }}"><svg><use href="#i-moon"/></svg></button>
+      <details class="menu"><summary class="icon-btn" aria-label="{{ t('Langue') }}"><svg><use href="#i-globe"/></svg></summary>
+        <div class="menu-panel">{% for code, info in LANGUAGES.items() %}<a href="/ui/langue/{{ code }}" class="{{ 'on' if code == lang }}">{{ info[0] }}</a>{% endfor %}</div></details>
+      <a class="btn btn-secondary btn-sm" href="/ui/deconnexion"><svg class="flip-rtl"><use href="#i-logout"/></svg>{{ t("Déconnexion") }}</a>
+    </div>
+  </header>
+  <main class="content">
+    <div class="page-head">
+      <div><h1>{{ t("Administration de la plateforme") }}</h1>
+        <p>{{ t("Supervision de l'agent DocVault : entreprises abonnées, volumes, santé et file de traitement. Le contenu des documents reste inaccessible (isolation des entreprises).") }}</p></div>
+      <div class="actions">
+        <button class="btn btn-secondary" data-admin-action="recover"><svg><use href="#i-refresh"/></svg>{{ t("Reprendre les traitements bloqués") }}</button>
+        <button class="btn btn-secondary" data-admin-action="scheduler/run"><svg><use href="#i-clock"/></svg>{{ t("Lancer les tâches périodiques") }}</button>
+      </div>
+    </div>
+    {% set tot = data.totaux %}
+    <section class="kpis">
+      <div class="kpi"><span class="kpi-top">{{ t("Entreprises") }}<span class="kpi-icon"><svg><use href="#i-building"/></svg></span></span><span class="kpi-value">{{ tot.entreprises }}</span></div>
+      <div class="kpi"><span class="kpi-top">{{ t("Documents") }}<span class="kpi-icon"><svg><use href="#i-folder"/></svg></span></span><span class="kpi-value">{{ tot.documents }}</span><span class="kpi-foot">{{ tot.volume_octets | filesize }}</span></div>
+      <div class="kpi kpi-warning"><span class="kpi-top">{{ t("À valider") }}<span class="kpi-icon"><svg><use href="#i-edit"/></svg></span></span><span class="kpi-value">{{ tot.a_valider }}</span></div>
+      <div class="kpi"><span class="kpi-top">{{ t("En traitement") }}<span class="kpi-icon"><svg><use href="#i-clock"/></svg></span></span><span class="kpi-value">{{ tot.en_traitement }}</span></div>
+      <div class="kpi kpi-danger"><span class="kpi-top">{{ t("En erreur") }}<span class="kpi-icon"><svg><use href="#i-alert"/></svg></span></span><span class="kpi-value">{{ tot.en_erreur }}</span></div>
+    </section>
+
+    <div class="grid grid-2-1">
+      <section class="card card-flush">
+        <div class="card-head"><h2>{{ t("Entreprises abonnées") }}</h2></div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>{{ t("Entreprise") }}</th><th>{{ t("État") }}</th><th class="num">{{ t("Documents") }}</th><th class="num">{{ t("Volume") }}</th><th>{{ t("À valider / erreurs") }}</th><th>{{ t("Dernière activité") }}</th></tr></thead>
+          <tbody>{% for e in data.entreprises %}
+            <tr><td><div class="doc-cell"><strong>{{ e.raison_sociale or t('Entreprise sans profil') }}</strong><small class="mono">{{ e.tenant_id }}</small></div></td>
+              <td><span class="badge {{ 'badge-success' if e.etat == 'running' else 'badge-neutral' }}">{{ t('Active') if e.etat == 'running' else e.etat }}</span></td>
+              <td class="num">{{ e.documents }}</td><td class="num">{{ e.volume_octets | filesize }}</td>
+              <td>{{ e.par_statut.get('a_valider', 0) }} / {{ e.par_statut.get('erreur', 0) }}</td>
+              <td class="nowrap">{{ e.derniere_activite | datetime_fr }}</td></tr>
+          {% else %}<tr><td colspan="6" class="empty">{{ t("Aucune entreprise abonnée.") }}</td></tr>{% endfor %}</tbody>
+        </table></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>{{ t("Composants") }}</h2></div>
+        <ul class="list">
+          {% for name, c in data.composants.items() %}
+          <li><div class="row"><span class="meta"><strong>{{ t(name | replace('_', ' ') | capitalize) }}</strong><small>{{ c.detail }}</small></span>
+            <span class="badge {{ 'badge-success' if c.ok else ('badge-neutral' if c.ok is none else 'badge-danger') }}">{{ t('OK') if c.ok else (t('non configuré') if c.ok is none else t('indisponible')) }}</span></div></li>
+          {% endfor %}
+        </ul>
+        <h3 class="section">{{ t("Configuration") }}</h3>
+        <ul class="list">{% for k, v in data.configuration.items() %}<li><div class="row"><span>{{ t(k | replace('_', ' ') | capitalize) }}</span><strong>{{ t('oui') if v is sameas true else (t('non') if v is sameas false else v) }}</strong></div></li>{% endfor %}</ul>
+      </section>
+    </div>
+  </main>
+</div>
 {% endblock %}

@@ -29,6 +29,13 @@ def upload(t, name, content, mime="application/pdf"):
 
 # ---------------------------------------------------------------- Metadonnees
 
+@pytest.mark.parametrize("name", list(SAMPLES))
+def test_every_sample_has_at_least_five_metadata(make_tenant, name):
+    t = make_tenant()
+    doc = upload(t, name, SAMPLES[name]())
+    business = {k: v for k, v in doc["metadonnees"].items() if k not in HIDDEN and v not in (None, "", [])}
+    assert len(business) >= 5, (name, business)
+    assert doc["categorie"] != "autre"
 
 
 def test_invoice_line_items_with_exact_prices(tenant):
@@ -45,6 +52,14 @@ def test_invoice_line_items_with_exact_prices(tenant):
     assert codes["lignes_coherentes"] is True
 
 
+def test_scanned_invoice_reads_table_rows(make_tenant):
+    tenant = make_tenant({"archivage_automatique": True})
+    doc = upload(tenant, "bouzid.pdf", SAMPLES["facture_bouzid_especes_scan.pdf"]())
+    m = doc["metadonnees"]
+    assert doc["ocr"]["methode"] == "ocr"
+    assert m["montant_ttc"] == 45071.25 and m["droit_timbre"] == 446.25
+    assert {line["designation"] for line in m["lignes"]} == {"Ramette papier A4", "Classeurs"}
+    assert doc["statut"] == "archive"
 
 
 # ------------------------------------------------------------------- Securite
@@ -72,6 +87,14 @@ def test_v1_plaintext_keys_are_migrated(client):
     assert r.status_code == 200
 
 
+def test_login_rate_limit(client, ui_login):
+    from app import ratelimit
+
+    ratelimit.reset_all()
+    with TestClient(app) as browser:
+        codes = [ui_login(browser, None, password="faux").status_code for _ in range(6)]
+    assert codes[:5] == [401] * 5 and codes[5] == 429
+    ratelimit.reset_all()
 
 
 
@@ -138,8 +161,38 @@ def test_isolated_parser_process():
 
 # ---------------------------------------------------------------------- Roles
 
+def test_company_user_role_is_restricted(tenant, invoice_pdf, monkeypatch):
+    from app.routers import ui
+
+    doc = upload(tenant, "f.pdf", invoice_pdf)
+    monkeypatch.setattr(ui, "login_with_noyau", lambda e, p: {"company_id": tenant.id, "role": "company_user"})
+    with TestClient(app) as browser:
+        r = browser.post("/ui/connexion", data={"mode": "noyau", "email": "u@x.dz", "password": "p"}, follow_redirects=False)
+        assert r.headers["location"] == "/ui"
+        h = {"X-Requested-With": "DocVault"}
+        assert browser.get("/api/v1/me").json()["data"]["role"] == "utilisateur"
+        assert browser.put("/api/v1/settings", json={"seuil_confiance": 0.5}, headers=h).status_code == 403
+        assert browser.post(f"/api/v1/documents/{doc['id']}/workflow", json={"action": "approuver"}, headers=h).status_code == 403
+        assert browser.post(f"/api/v1/documents/{doc['id']}/comments", json={"texte": "Vu"}, headers=h).status_code == 200
 
 
+def test_platform_admin_console(tenant, monkeypatch):
+    from app.routers import ui
+
+    with TestClient(app) as browser:
+        r = browser.post("/ui/connexion", data={"mode": "admin", "admin_token": "jeton-admin-test"}, follow_redirects=False)
+        assert r.headers["location"] == "/ui/admin"
+        page = browser.get("/ui/admin")
+        assert page.status_code == 200 and tenant.id in page.text
+        assert browser.get("/ui", follow_redirects=False).status_code == 303  # pas d'acces a l'espace entreprise
+    overview = TestClient(app).get("/api/v1/admin/overview", headers={"X-Admin-Token": "jeton-admin-test"}).json()["data"]
+    assert overview["totaux"]["entreprises"] >= 1 and "composants" in overview
+    assert TestClient(app).get("/api/v1/admin/overview", headers={"X-Admin-Token": "faux"}).status_code == 403
+    assert TestClient(app).get("/api/v1/admin/overview", headers=tenant.headers).status_code == 401
+    monkeypatch.setattr(ui, "login_with_noyau", lambda e, p: {"company_id": None, "role": "platform_admin"})
+    with TestClient(app) as browser:
+        r = browser.post("/ui/connexion", data={"mode": "noyau", "email": "a@x.dz", "password": "p"}, follow_redirects=False)
+        assert r.headers["location"] == "/ui/admin"
 
 
 # ---------------------------------------------------------------- Cycle de vie
@@ -229,8 +282,21 @@ def test_legal_hold_and_destruction(client, tenant, invoice_pdf):
     assert client.get("/api/v1/retention", headers=tenant.headers).json()["data"] == []
 
 
+def test_probable_duplicate_detection(tenant):
+    first = upload(tenant, "a.pdf", make_text_pdf(INVOICE_TEXT))
+    second = upload(tenant, "b.pdf", make_text_pdf(INVOICE_TEXT + "\nCopie client"))
+    assert second["doublon_probable_de"] == first["id"] and second["statut"] == "a_valider"
 
 
+def test_scanned_duplicates_detected_without_false_positives(make_tenant):
+    from scripts.generate_samples import ATTESTATION, BAIL, CONTRAT_CDD, scanned_pdf, text_pdf
+
+    t = make_tenant()
+    distinct = [upload(t, n, SAMPLES[n]()) for n in SAMPLES]
+    assert all(d["doublon_probable_de"] is None for d in distinct), [d["fichier"] for d in distinct if d["doublon_probable_de"]]
+    rescan = upload(t, "contrat_rescanne.pdf", scanned_pdf(CONTRAT_CDD, seed=9))  # meme contrat, autre scan
+    original = next(d for d in distinct if d["fichier"].startswith("contrat_cdd"))
+    assert rescan["doublon_probable_de"] == original["id"]
 
 
 def test_invoices_from_same_supplier_are_not_duplicates(tenant):
@@ -239,6 +305,17 @@ def test_invoices_from_same_supplier_are_not_duplicates(tenant):
     assert first["doublon_probable_de"] is None and other["doublon_probable_de"] is None
 
 
+def test_multi_document_pdf_split(client, tenant):
+    import pymupdf as fitz
+
+    pdf = fitz.open()
+    for text in (INVOICE_TEXT, CONTRACT_TEXT):
+        pdf.insert_pdf(fitz.open(stream=make_text_pdf(text), filetype="pdf"))
+    doc = upload(tenant, "lot.pdf", pdf.tobytes())
+    assert doc["statut"] == "a_valider" and len(doc["classification"]["scission"]) == 2
+    parts = client.post(f"/api/v1/documents/{doc['id']}/split", headers=tenant.headers).json()["data"]["parties"]
+    assert sorted(tenant.get(p["id"])["categorie"] for p in parts) == ["contrat", "facture"]
+    assert client.get(f"/api/v1/documents/{doc['id']}", headers=tenant.headers).status_code == 404
 
 
 
@@ -270,6 +347,17 @@ def test_bus_reference_objects_and_three_way_matching(client, tenant):
 
 # ---------------------------------------------------------- Recherche, exports
 
+def test_natural_language_and_fuzzy_search(client, tenant, invoice_pdf, contract_scan):
+    upload(tenant, "f.pdf", invoice_pdf)
+    upload(tenant, "c.pdf", contract_scan)
+    search = lambda q: client.get("/api/v1/documents", headers=tenant.headers, params={"q": q}).json()["data"]
+    r = search("factures de baraka en mars 2026")
+    assert r["total"] == 1 and any("mars 2026" in label for label in r["interpretation"])
+    assert search("contrats de 2026")["total"] == 1
+    assert search("factures de plus de 300 000 DA")["total"] == 0
+    fuzzy = search("barka")
+    assert fuzzy["total"] == 1 and fuzzy["suggestion"] == "baraka"
+    assert "<mark>" in (search("ordinateur")["items"][0]["extrait"] or "")
 
 
 def test_invoice_direction_and_documents_export(client, make_tenant):
@@ -291,6 +379,13 @@ def test_invoice_direction_and_documents_export(client, make_tenant):
     assert b"Echeance" not in docs_csv.content and b"Paiement" not in docs_csv.content
 
 
+def test_viewer_pages_and_locate(client, tenant, contract_scan):
+    doc = upload(tenant, "c.pdf", contract_scan)
+    png = client.get(f"/api/v1/documents/{doc['id']}/pages/1", headers=tenant.headers)
+    assert png.status_code == 200 and png.content.startswith(b"\x89PNG")
+    assert client.get(f"/api/v1/documents/{doc['id']}/pages/9", headers=tenant.headers).status_code == 404
+    zones = client.get(f"/api/v1/documents/{doc['id']}/locate", headers=tenant.headers, params={"champ": "salaire"}).json()["data"]["zones"]
+    assert zones and zones[0]["page"] == 1 and 0 < zones[0]["x"] < 1
 
 
 def test_bulk_actions(client, make_tenant):
@@ -393,6 +488,19 @@ def test_daily_digest_email(tenant, invoice_pdf, monkeypatch):
 
 # ------------------------------------------------------------ Interface v2
 
+def test_all_pages_render_in_three_languages(client, tenant, invoice_pdf, contract_scan, ui_login):
+    doc = upload(tenant, "f.pdf", invoice_pdf)
+    upload(tenant, "c.pdf", contract_scan)
+    with TestClient(app) as browser:
+        ui_login(browser, tenant)
+        for lang in ("fr", "ar", "en"):
+            browser.get(f"/ui/langue/{lang}")
+            for path in ["/ui", "/ui/importer", "/ui/documents", "/ui/documents?q=factures+de+baraka", f"/ui/documents/{doc['id']}",
+                         "/ui/parametres"]:
+                r = browser.get(path)
+                assert r.status_code == 200, (lang, path)
+            assert ('dir="rtl"' in r.text) == (lang == "ar")
+        assert "لوحة القيادة" in browser.get("/ui/langue/ar", follow_redirects=True).text
 
 
 def test_settings_only_expose_company_profile_and_scanning(client, tenant):
@@ -432,3 +540,19 @@ def test_settings_normalize_company_nif(client, tenant):
 def test_health_components(client):
     data = client.get("/health").json()["data"]["composants"]
     assert {"ocr", "stockage", "antivirus", "pdfa", "file_traitement"} <= set(data)
+
+
+def test_pwa_assets(client):
+    assert client.get("/manifest.webmanifest").json()["start_url"] == "/ui"
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200 and sw.headers["service-worker-allowed"] == "/"
+
+
+def test_tilted_and_shaded_photo_is_deskewed_and_read(tenant):
+    """Photo prise de travers (3 degres) avec une ombre : redressement + lecture correcte du salaire."""
+    with open("samples/tests/05_photo_contrat_de_travers.jpg", "rb") as f:
+        doc = upload(tenant, "photo.jpg", f.read(), "image/jpeg")
+    m = doc["metadonnees"]
+    assert doc["categorie"] == "contrat" and doc["ocr"]["methode"] == "ocr"
+    assert m["salaire"] == 72000.0 and m["partie_2"] == "Monsieur MEZIANE Sara"
+    assert abs(doc["classification"]["pages"][0]["redressement"]) > 2
