@@ -93,3 +93,21 @@ def test_reprocess_image_upload(staged_documents, monkeypatch):
     assert jobs.recover() == 1
     db.refresh(document)
     assert document.status == "a_valider"
+
+
+def test_archives_original_and_verifies_integrity(staged_documents, tmp_path, monkeypatch):
+    from app.services.storage import LocalStorage
+
+    db, tenant = staged_documents
+    storage = LocalStorage(tmp_path / "archive")
+    monkeypatch.setattr(pipeline, "get_storage", lambda: storage)
+    content = make_text_pdf(INVOICE_TEXT)
+    document = pipeline.ingest_upload(db, tenant, "facture.pdf", content, "application/pdf", "test")
+    pipeline.process_document(db, tenant.id, document.id)
+    assert document.fields["numero"] == "FAC-2026-0145"
+    assert document.checks["blocking"] == []
+    pipeline.validate_and_archive(db, document, "test")
+    assert document.status == "archive"
+    assert pipeline.read_file(document) == content
+    assert pipeline.verify_integrity(db, document, "test")["integre"]
+    assert not pipeline.staging_path(document).exists()

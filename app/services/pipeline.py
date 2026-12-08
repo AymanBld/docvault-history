@@ -1,46 +1,89 @@
-"""Depot et traitement des documents dans la zone de travail du tenant."""
+"""
+Pipeline documentaire de l'agent DocVault.
 
+    depot (antivirus, empreinte)  ->  OCR isole (Tesseract)  ->  classification
+    (regles + apprentissage)  ->  extraction + enrichissement + fiche tiers
+    ->  controles  ->  doublons probables  ->  archivage Nextcloud  ->  index
+
+Regles d'integrite :
+  * le fichier d'origine est archive TEL QUEL ; son empreinte SHA-256 est
+    calculee au depot, re-verifiee apres l'ecriture dans le stockage, puis a
+    chaque telechargement ;
+  * le fichier archive reste en lecture seule ; les corrections de metadonnees
+    sont conservees dans l'historique du document ;
+  * un doublon exact (meme SHA-256 pour le meme tenant) est refuse, un
+    doublon probable (meme numero et meme emetteur, ou scan quasi identique)
+    est signale et soumis a validation ;
+  * toutes les requetes filtrent par tenant_id.
+"""
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import mimetypes
 import re
 import threading
-from datetime import date
+from datetime import date, timedelta
+from math import isfinite
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..database import SessionLocal
 from ..envelope import AgentError
-
-from ..models import Counter, DocSource, DocStatus, Document, Tenant, utcnow
-
+from ..models import (
+    BusObject, ClassifierStat, Comment, Counter, DocSource, DocStatus, Document, ShareLink, Tenant,
+    Workflow, utcnow,
+)
 from .antivirus import scan_bytes
-from .text_utils import safe_filename
-
-from .tenant_config import validate_config
-
-from .ocr import OCRError, detect_language
-
-from .isolation import extract_text_safely
-from .ocr import SUPPORTED_IMAGE_TYPES, to_pdf_bytes
-
-from .classifier import category_label, classify
-
+from .classifier import CATEGORIES, category_label, classify
 from .extractor import extract_fields
+from .isolation import extract_text_safely
+from .ocr import OCRError, SUPPORTED_IMAGE_TYPES, detect_language, to_pdf_bytes
+from .storage import StorageError, get_storage, tenant_prefix
+from .tenant_config import validate_config
+from .text_utils import normalize, safe_filename
 
-from .text_utils import normalize
-
+log = logging.getLogger("docvault.pipeline")
 
 ALLOWED_TYPES = {"application/pdf"} | SUPPORTED_IMAGE_TYPES
+EDITABLE_CATEGORIES = set(CATEGORIES)
+LONG_RETENTION = {"facture", "devis_proforma", "bon_commande", "bon_livraison", "contrat", "fiche_paie", "releve_bancaire"}
+NUMERIC_FIELDS = {"taux_tva", "droit_timbre", "loyer", "salaire", "capital_social", "remise", "net_a_payer",
+                  "salaire_base", "salaire_brut", "irg", "primes", "solde_initial", "solde_final"}
 _reference_lock = threading.Lock()
 
 
+# ---------------------------------------------------------------------------
+# Outils
+# ---------------------------------------------------------------------------
+
 def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def tenant_config(tenant: Tenant) -> dict:
+    return validate_config(None, tenant.config or {})
+
+
+def _name_key(name: str | None) -> str | None:
+    if not name:
+        return None
+    key = re.sub(r"\b(sarl|eurl|spa|snc|ets|epe|epic|la|le|l)\b", " ", normalize(name))
+    key = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", key).strip()
+    return key[:80] or None
+
+
+def invoice_direction(fields: dict, profile: dict) -> str:
+    """'vente' si l'entreprise (profil : raison sociale, NIF) est l'emettrice de la facture, sinon 'achat'."""
+    own_nif = re.sub(r"\D", "", profile.get("nif_entreprise") or "")
+    if own_nif and fields.get("nif_emetteur") == own_nif:
+        return "vente"
+    own_name = _name_key(profile.get("raison_sociale"))
+    return "vente" if own_name and own_name == _name_key(fields.get("emetteur")) else "achat"
 
 
 def next_reference(db: Session, tenant_id: str) -> str:
@@ -76,25 +119,18 @@ def staging_path(doc: Document) -> Path:
     return folder / f"{doc.id}.bin"
 
 
-def tenant_config(tenant: Tenant) -> dict:
-    return validate_config(None, tenant.config or {})
-
-
-def _name_key(name: str | None) -> str | None:
-    if not name:
-        return None
-    key = re.sub(r"\b(sarl|eurl|spa|snc|ets|epe|epic|la|le|l)\b", " ", normalize(name))
-    key = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", key).strip()
-    return key[:80] or None
-
-
-def invoice_direction(fields: dict, profile: dict) -> str:
-    """'vente' si l'entreprise (profil : raison sociale, NIF) est l'emettrice de la facture, sinon 'achat'."""
-    own_nif = re.sub(r"\D", "", profile.get("nif_entreprise") or "")
-    if own_nif and fields.get("nif_emetteur") == own_nif:
-        return "vente"
-    own_name = _name_key(profile.get("raison_sociale"))
-    return "vente" if own_name and own_name == _name_key(fields.get("emetteur")) else "achat"
+def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
+    if content[:4] == b"%PDF":
+        return "application/pdf"
+    signatures = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"II*\x00": "image/tiff",
+                  b"MM\x00*": "image/tiff", b"BM": "image/bmp", b"RIFF": "image/webp"}
+    for magic, mime in signatures.items():
+        if content.startswith(magic):
+            return mime
+    guessed = mimetypes.guess_type(filename)[0]
+    if guessed in ALLOWED_TYPES or declared in ALLOWED_TYPES:
+        return "application/octet-stream"  # extension trompeuse : le contenu ne correspond pas
+    return declared or guessed or "application/octet-stream"
 
 
 def _first_value(fields: dict, *keys: str):
@@ -162,19 +198,25 @@ def apply_checks(doc: Document) -> None:
     doc.checks = run_checks(doc.category, doc.subcategory, doc.fields or {})
 
 
-def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
-    if content[:4] == b"%PDF":
-        return "application/pdf"
-    signatures = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"II*\x00": "image/tiff",
-                  b"MM\x00*": "image/tiff", b"BM": "image/bmp", b"RIFF": "image/webp"}
-    for magic, mime in signatures.items():
-        if content.startswith(magic):
-            return mime
-    guessed = mimetypes.guess_type(filename)[0]
-    if guessed in ALLOWED_TYPES or declared in ALLOWED_TYPES:
-        return "application/octet-stream"  # extension trompeuse : le contenu ne correspond pas
-    return declared or guessed or "application/octet-stream"
+def _archive_folder(doc: Document) -> str:
+    folder = CATEGORIES.get(doc.category or "autre", CATEGORIES["autre"]).folder
+    when = doc.doc_date or doc.created_at.date()
+    return f"{tenant_prefix(doc.tenant_id)}/{folder}/{when.year:04d}/{when.month:02d}"
 
+
+def compute_retention(doc: Document, config: dict) -> date:
+    years = config["conservation_ans"] if doc.category in LONG_RETENTION else config["conservation_autres_ans"]
+    base = doc.expiry_date if (doc.category == "contrat" and doc.expiry_date) else (
+        doc.doc_date or (doc.archived_at or utcnow()).date())
+    try:
+        return base.replace(year=base.year + years)
+    except ValueError:  # 29 fevrier
+        return base.replace(year=base.year + years, day=28)
+
+
+# ---------------------------------------------------------------------------
+# Depot
+# ---------------------------------------------------------------------------
 
 def ingest_upload(db: Session, tenant: Tenant, filename: str, content: bytes, declared_type: str | None,
                   actor: str, source: str = DocSource.UPLOAD.value, tags: list[str] | None = None,
@@ -224,20 +266,9 @@ def ingest_upload(db: Session, tenant: Tenant, filename: str, content: bytes, de
     return doc
 
 
-def read_file(doc: Document, version: str = "original", verify: bool = True) -> bytes:
-    staging = staging_path(doc)
-    if version == "ocr":
-        searchable = staging.with_suffix(".ocr.pdf")
-        if searchable.exists():
-            return searchable.read_bytes()
-        raise AgentError("Aucune version OCR cherchable pour ce document", 404)
-    if not staging.exists():
-        raise AgentError("Fichier indisponible", 404)
-    content = staging.read_bytes()
-    if verify and sha256(content) != doc.sha256:
-        raise AgentError("Integrite compromise : empreinte SHA-256 differente de celle enregistree", 500)
-    return content
-
+# ---------------------------------------------------------------------------
+# Traitement (execute par la file de traitement, voir jobs.py)
+# ---------------------------------------------------------------------------
 
 def process_document_job(tenant_id: str, document_id: str) -> None:
     """Point d'entree de la file de traitement : ouvre sa propre session."""
@@ -257,7 +288,7 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
         content = read_file(doc, verify=True)
         pdf_bytes = to_pdf_bytes(content, doc.mime_type)
         result = extract_text_safely(pdf_bytes, config["langues_ocr"])
-    except (OCRError, AgentError) as exc:
+    except (OCRError, StorageError, AgentError) as exc:
         message = getattr(exc, "message", None) or str(exc)
         doc.status = DocStatus.ERREUR.value
         doc.error = message
@@ -291,9 +322,236 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     if result.searchable_pdf:
         staging_path(doc).with_suffix(".ocr.pdf").write_bytes(result.searchable_pdf)
 
+    if doc.category == "facture" and doc.direction == "achat" and config["workflow_approbation"]:
+        doc.workflow_status = Workflow.A_APPROUVER.value
+
+    blocking = (doc.checks or {}).get("blocking") or []
+    auto = (
+        config["archivage_automatique"] and doc.category != "autre"
+        and (doc.confidence or 0) >= config["seuil_confiance"]
+        and not blocking and bool(result.text)
+    )
     doc.status = DocStatus.A_VALIDER.value
     db.commit()
+    if auto:
+        try:
+            archive_document(db, doc, actor="systeme", validated_by="auto")
+        except AgentError as exc:
+            # Stockage indisponible (risque R5) : le document reste en attente, rien n'est perdu.
+            db.rollback()
+            doc = get_document(db, tenant_id, document_id)
+            doc.error = f"Archivage differe : {exc.message}"
+            db.commit()
+
     return doc
+
+
+# ---------------------------------------------------------------------------
+# Archivage
+# ---------------------------------------------------------------------------
+
+def _sidecar(doc: Document) -> bytes:
+    """Fiche de metadonnees JSON deposee a cote du fichier (archive auto-descriptive)."""
+    meta = {
+        "reference": doc.reference, "document_id": doc.id, "fichier": doc.filename, "sha256": doc.sha256,
+        "categorie": doc.category, "sous_categorie": doc.subcategory, "confiance": doc.confidence,
+        "source": doc.source, "version": doc.version, "metadonnees": doc.fields, "etiquettes": doc.tags,
+        "conformite": (doc.checks or {}).get("score"), "conserver_jusqu_au": str(doc.retention_until or ""),
+        "archive_le": (doc.archived_at or utcnow()).isoformat() + "Z", "valide_par": doc.validated_by,
+    }
+    return json.dumps(meta, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+
+
+def archive_document(db: Session, doc: Document, actor: str, validated_by: str, commit: bool = True,
+                     content: bytes | None = None) -> Document:
+    if doc.is_archived:
+        raise AgentError("Ce document est deja archive", 409)
+    if doc.status == DocStatus.EN_TRAITEMENT.value and validated_by != "auto" and content is None:
+        raise AgentError("Le document est encore en cours de traitement", 409)
+
+    storage = get_storage()
+    staging = staging_path(doc)
+    if content is None:
+        if not staging.exists():
+            raise AgentError("Fichier introuvable dans la zone de traitement", 404)
+        content = staging.read_bytes()
+    if sha256(content) != doc.sha256:
+        raise AgentError("Integrite compromise : le fichier ne correspond plus a son empreinte", 500)
+
+    tenant = db.get(Tenant, doc.tenant_id)
+    config = tenant_config(tenant)
+    folder = _archive_folder(doc)
+    version_suffix = f"_v{doc.version}" if (doc.version or 1) > 1 else ""
+    path = f"{folder}/{doc.reference}{version_suffix}_{doc.filename}"
+    try:
+        storage.put(path, content, doc.mime_type)
+        if sha256(storage.get(path)) != doc.sha256:  # relecture de controle
+            raise AgentError("Integrite : le fichier relu dans l'archive differe de l'original", 502)
+        ocr_tmp = staging.with_suffix(".ocr.pdf")
+        if ocr_tmp.exists():
+            doc.ocr_pdf_path = f"{folder}/{doc.reference}_ocr.pdf"
+            storage.put(doc.ocr_pdf_path, ocr_tmp.read_bytes(), "application/pdf")
+        doc.archived_at = utcnow()
+        doc.validated_by = validated_by
+        doc.retention_until = compute_retention(doc, config)
+        storage.put(f"{folder}/{doc.reference}.metadata.json", _sidecar(doc), "application/json")
+    except StorageError as exc:
+        raise AgentError(f"Archivage impossible : {exc}", 502)
+
+    doc.storage_backend = storage.name
+    doc.storage_path = path
+    doc.status = DocStatus.ARCHIVE.value
+    doc.error = None
+
+    if doc.parent_id:
+        previous = db.execute(select(Document).where(
+            Document.tenant_id == doc.tenant_id, Document.superseded_by.is_(None), Document.id != doc.id,
+            or_(Document.id == doc.parent_id, Document.parent_id == doc.parent_id),
+            Document.version < doc.version,
+        )).scalars().all()
+        for old in previous:
+            old.superseded_by = doc.id
+    if commit:
+        db.commit()
+    staging.unlink(missing_ok=True)
+    staging.with_suffix(".ocr.pdf").unlink(missing_ok=True)
+    return doc
+
+
+def read_file(doc: Document, version: str = "original", verify: bool = True) -> bytes:
+    if version == "ocr":
+        if doc.ocr_pdf_path and doc.is_archived:
+            try:
+                return get_storage().get(doc.ocr_pdf_path)
+            except StorageError as exc:
+                raise AgentError(str(exc), 502)
+        local = staging_path(doc).with_suffix(".ocr.pdf")
+        if local.exists():
+            return local.read_bytes()
+        raise AgentError("Aucune version OCR cherchable pour ce document", 404)
+
+    if doc.is_archived and doc.storage_path:
+        try:
+            content = get_storage().get(doc.storage_path)
+        except StorageError as exc:
+            raise AgentError(str(exc), 502)
+    else:
+        staging = staging_path(doc)
+        if not staging.exists():
+            raise AgentError("Fichier indisponible", 404)
+        content = staging.read_bytes()
+    if verify and sha256(content) != doc.sha256:
+        raise AgentError("Integrite compromise : empreinte SHA-256 differente de celle enregistree", 500)
+    return content
+
+
+def verify_integrity(db: Session, doc: Document, actor: str) -> dict:
+    try:
+        content = read_file(doc, verify=False)
+        actual = sha256(content)
+        ok = actual == doc.sha256
+        detail = "Empreinte conforme" if ok else "Empreinte differente : fichier altere"
+    except AgentError as exc:
+        ok, actual, detail = False, None, exc.message
+    db.commit()
+    return {"integre": ok, "sha256_attendu": doc.sha256, "sha256_calcule": actual, "detail": detail,
+            "verifie_le": utcnow().isoformat() + "Z"}
+
+
+# ---------------------------------------------------------------------------
+# Corrections / validation humaine
+# ---------------------------------------------------------------------------
+
+def _coerce(key: str, value):
+    if isinstance(value, str):
+        value = value.strip()[:500]
+    if value in ("", None):
+        return None
+    if (key.startswith("montant") and key != "montant_en_lettres") or key in NUMERIC_FIELDS:
+        try:
+            number = float(str(value).replace(" ", "").replace(" ", "").replace(",", "."))
+            if isfinite(number):
+                return number
+        except ValueError:
+            pass
+        raise AgentError(f"Valeur numerique attendue pour '{key}'", 422)
+    return value
+
+
+def update_document(db: Session, doc: Document, actor: str, category: str | None = None,
+                    fields: dict | None = None) -> Document:
+    if doc.status == DocStatus.EN_TRAITEMENT.value:
+        raise AgentError("Le document est encore en cours de traitement", 409)
+
+    reclassify = bool(category and category != doc.category)
+    current = dict(doc.fields or {})
+    if reclassify:
+        if doc.is_archived:
+            raise AgentError("La categorie d'un document archive est verrouillee", 409)
+        if category not in EDITABLE_CATEGORIES:
+            raise AgentError("Categorie inconnue", 422)
+        current = extract_fields(doc.ocr_text or "", category, doc.language)
+
+    changes = {}
+    for key, value in (fields or {}).items():
+        key = str(key)[:48]
+        if key.startswith("_") or key == "lignes":
+            continue
+        value = _coerce(key, value)
+        if value is None:
+            if key in current:
+                changes[key] = {"avant": current.pop(key), "apres": None}
+        elif current.get(key) != value:
+            changes[key] = {"avant": current.get(key), "apres": value}
+            current[key] = value
+    if not changes and not reclassify:
+        return doc
+
+    # Reserve la version lue avant de publier la correction et son historique en une transaction.
+    now = utcnow()
+    claimed = db.execute(update(Document).where(
+        Document.id == doc.id, Document.tenant_id == doc.tenant_id, Document.updated_at == doc.updated_at,
+    ).values(updated_at=now).execution_options(synchronize_session=False))
+    if claimed.rowcount != 1:
+        raise AgentError("Le document a change. Actualisez la page avant de recommencer.", 409)
+
+    if reclassify:
+        doc.category = category
+        doc.subcategory = None
+        doc.confidence = 1.0
+        doc.classification_details = {**(doc.classification_details or {}), "evidence": ["categorie choisie par l'utilisateur"]}
+    doc.fields = current
+    doc.updated_at = now
+    if doc.is_archived:
+        doc.metadata_history = [*(doc.metadata_history or []), {
+            "date": now.isoformat(timespec="seconds") + "Z", "acteur": actor, "champs": changes,
+        }]
+    if doc.source != DocSource.BUS.value:
+        if doc.category == "facture":
+            config = tenant_config(db.get(Tenant, doc.tenant_id))
+            doc.direction = invoice_direction(doc.fields, config)
+        apply_checks(doc)
+    refresh_index(doc)
+    db.commit()
+    return doc
+
+
+def validate_and_archive(db: Session, doc: Document, actor: str) -> Document:
+    if doc.status == DocStatus.ERREUR.value:
+        raise AgentError("Document en erreur : relancez le traitement avant de l'archiver", 409)
+    return archive_document(db, doc, actor=actor,
+                            validated_by="noyau" if doc.source == DocSource.BUS.value else "utilisateur")
+
+
+def delete_document(db: Session, doc: Document, actor: str) -> None:
+    if doc.is_archived:
+        raise AgentError("Un document archive ne peut pas etre supprime (voir la conservation legale)", 409)
+    staging = staging_path(doc)
+    staging.unlink(missing_ok=True)
+    staging.with_suffix(".ocr.pdf").unlink(missing_ok=True)
+    db.query(Comment).filter(Comment.document_id == doc.id, Comment.tenant_id == doc.tenant_id).delete()
+    db.delete(doc)
+    db.commit()
 
 
 def reset_for_reprocess(db: Session, doc: Document, actor: str) -> Document:
@@ -304,3 +562,72 @@ def reset_for_reprocess(db: Session, doc: Document, actor: str) -> Document:
     doc.processing_started_at = utcnow()
     db.commit()
     return doc
+
+
+def create_version(db: Session, tenant: Tenant, doc: Document, filename: str, content: bytes,
+                   declared_type: str | None, actor: str) -> Document:
+    """Nouvelle version d'un document : l'ancienne reste archivee et est marquee "remplacee"."""
+    if doc.superseded_by:
+        raise AgentError("Une version plus recente existe deja : deposez la nouvelle version sur celle-ci", 409)
+    new = ingest_upload(db, tenant, filename, content, declared_type, actor, source=DocSource.VERSION.value,
+                        tags=doc.tags, parent=doc)
+    return new
+
+
+# ---------------------------------------------------------------------------
+# Purge (POST /tenant/deactivate)
+# ---------------------------------------------------------------------------
+
+def purge_tenant(db: Session, tenant: Tenant) -> dict:
+    count = db.query(Document).filter(Document.tenant_id == tenant.id).count()
+    storage_ok = True
+    try:
+        get_storage().delete_tree(tenant_prefix(tenant.id))
+    except StorageError as exc:
+        storage_ok = False
+        log.error("Purge du stockage incomplete pour un tenant : %s", exc)
+    staging = get_settings().staging_dir / tenant.id
+    if staging.is_dir():
+        for item in staging.iterdir():
+            item.unlink(missing_ok=True)
+        staging.rmdir()
+    for model in (Comment, ShareLink, BusObject, ClassifierStat, Document, Counter):
+        db.query(model).filter(model.tenant_id == tenant.id).delete(synchronize_session=False)
+    db.delete(tenant)
+    db.commit()
+    return {"documents_supprimes": count, "stockage_purge": storage_ok}
+
+
+def contracts_expiring(db: Session, tenant_id: str, days: int) -> list[Document]:
+    limit = date.today() + timedelta(days=days)
+    return list(db.execute(select(Document).where(
+        Document.tenant_id == tenant_id, Document.category == "contrat", Document.superseded_by.is_(None),
+        Document.expiry_date.is_not(None), Document.expiry_date <= limit,
+    ).order_by(Document.expiry_date)).scalars())
+
+
+def enrich_existing(db: Session, doc: Document) -> int:
+    """
+    Ajoute aux documents deja traites (ex. archives par la v1) les metadonnees que l'extracteur
+    actuel sait produire. N'ajoute QUE des champs absents : aucune valeur existante ni aucun
+    fichier n'est modifie (l'empreinte SHA-256 de l'archive reste inchangee). Retourne le nombre
+    de champs ajoutes.
+    """
+    if not doc.ocr_text or not doc.category or doc.source == DocSource.BUS.value:
+        return 0
+    if doc.language is None:
+        doc.language = detect_language(doc.ocr_text)
+    fresh = extract_fields(doc.ocr_text, doc.category, doc.language)
+    current = dict(doc.fields or {})
+    added = [k for k in fresh if k not in current and fresh[k] not in (None, "", [])]
+    if not added:
+        return 0
+    for key in added:
+        current[key] = fresh[key]
+    doc.fields = current
+    if doc.category == "facture" and doc.direction is None:
+        doc.direction = invoice_direction(current, tenant_config(db.get(Tenant, doc.tenant_id)))
+    refresh_index(doc)
+    if not doc.is_archived:
+        apply_checks(doc)
+    return len(added)
