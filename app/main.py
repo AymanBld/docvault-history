@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -83,6 +83,16 @@ def create_app() -> FastAPI:
     @app.get("/", include_in_schema=False)
     def root():
         return RedirectResponse("/ui", status_code=307)
+
+    @app.get("/sw.js", include_in_schema=False)
+    def service_worker():
+        # Le service worker doit etre servi a la racine pour couvrir /ui (application installable).
+        return FileResponse(STATIC_DIR / "js" / "sw.js", media_type="text/javascript",
+                            headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def manifest():
+        return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
 
     return app
 

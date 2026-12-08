@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}{{ t("Paramètres") }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>{{ t("Paramètres") }}</h1><p>{{ t("Profil de votre entreprise et réglages de numérisation et de classement.") }}</p></div>
+</div>
+{% if not ctx.can('settings') %}
+<div class="alert alert-info"><svg><use href="#i-lock"/></svg><div class="alert-body">{{ t("Seul l'administrateur de l'entreprise peut modifier les paramètres.") }}</div></div>
+{% endif %}
+
+<div class="settings-layout">
+  <nav class="settings-nav">
+    {% for code, label in groups %}<a href="#{{ code }}">{{ t(label) }}</a>{% endfor %}
+  </nav>
+  <form id="settings-form" class="stack" data-readonly="{{ 'false' if ctx.can('settings') else 'true' }}">
+    {% for code, label in groups %}
+    <section class="card" id="{{ code }}">
+      <div class="card-head"><h2>{{ t(label) }}</h2></div>
+      {% for key, spec in schema.properties.items() if spec.group == code %}
+      <div class="setting">
+        <div><strong>{{ t(key | replace('_', ' ') | capitalize) }}</strong><p>{{ t(spec.description) }}</p></div>
+        <div class="setting-input">
+          {% if spec.type == 'boolean' %}
+            <label class="switch"><input type="checkbox" name="{{ key }}" {{ 'checked' if config[key] }} {{ 'disabled' if not ctx.can('settings') }}><span></span></label>
+          {% elif spec.type in ['number', 'integer'] %}
+            <input type="number" name="{{ key }}" value="{{ config[key] }}" min="{{ spec.minimum }}" max="{{ spec.maximum }}" step="{{ '0.05' if spec.type == 'number' else '1' }}" data-type="{{ spec.type }}" {{ 'disabled' if not ctx.can('settings') }}>
+          {% else %}
+            <input type="text" name="{{ key }}" value="{{ config[key] }}" {% if key == 'nif_entreprise' %}inputmode="numeric" dir="ltr"{% endif %} {{ 'disabled' if not ctx.can('settings') }}>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </section>
+    {% endfor %}
+    {% if ctx.can('settings') %}<div class="sticky-save"><button class="btn btn-primary btn-lg" type="submit"><svg><use href="#i-check"/></svg>{{ t("Enregistrer les paramètres") }}</button></div>{% endif %}
+  </form>
+</div>
+{% endblock %}

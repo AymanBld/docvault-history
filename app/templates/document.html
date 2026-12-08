@@ -245,6 +245,18 @@
           {% elif doc.workflow_status == 'a_approuver' %}<span class="muted small">{{ t("En attente de l'administrateur.") }}</span>{% endif %}
         </div>
       </div>
+      {% if matching %}
+      <div class="meta-group"><h3>{{ t("Rapprochement commande / livraison / facture") }}</h3>
+        <div class="match">
+          <div class="{{ 'ok' if matching.commande else 'missing' }}"><strong><svg><use href="#i-cart"/></svg>{{ t("Commande") }}</strong>
+            {% if matching.commande %}{{ matching.commande.numero }}<br><span class="muted">{{ matching.commande.montant_total_ht | dzd }} HT</span>{% else %}{{ t("Non reçue") }}{% endif %}</div>
+          <div class="{{ 'ok' if matching.expedition and matching.expedition.statut == 'livree' else ('missing' if not matching.expedition else '') }}"><strong><svg><use href="#i-truck"/></svg>{{ t("Expédition") }}</strong>
+            {% if matching.expedition %}{{ matching.expedition.numero }}<br><span class="muted">{{ matching.expedition.statut }} · {{ matching.expedition.transporteur or '' }}</span>{% else %}{{ t("Non reçue") }}{% endif %}</div>
+          <div class="{{ 'ok' if matching.concordant }}"><strong><svg><use href="#i-receipt"/></svg>{{ t("Facture") }}</strong>{{ doc.doc_number }}<br><span class="muted">{{ f.get('montant_ht') | dzd }} HT</span></div>
+        </div>
+        {% for e in matching.ecarts %}<p class="small muted">• {{ t(e) }}</p>{% endfor %}
+      </div>
+      {% endif %}
       {% endif %}
 
       <div class="meta-group"><h3>{{ t("Étiquettes") }}</h3>
