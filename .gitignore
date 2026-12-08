@@ -1,0 +1,15 @@
+data/
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.key
+*.db
+*.db-*
+*.log
+~$*
+admin_token.txt

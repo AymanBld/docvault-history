@@ -1,0 +1,14 @@
+data/
+tests/
+samples/
+**/__pycache__/
+*.pyc
+.env*
+**/.env*
+**/*.db
+**/*.db-*
+**/*.key
+**/.git
+.venv/
+venv/
+.pytest_cache/
