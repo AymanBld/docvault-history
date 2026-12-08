@@ -185,3 +185,12 @@ def upload_page(request: Request, db: Session = Depends(get_db)):
     ctx = _guard(request, db)
     config = {**DEFAULTS, **(ctx.tenant.config or {})}
     return _render(request, "upload.html", ctx, active="upload", config=config)
+
+
+@router.get("/documents/{document_id}", response_class=HTMLResponse)
+def document_page(document_id: str, request: Request, db: Session = Depends(get_db)):
+    ctx = _guard(request, db)
+    doc = db.scalar(select(Document).where(Document.tenant_id == ctx.id, Document.id == document_id))
+    if doc is None:
+        return RedirectResponse("/ui/documents", status_code=303)
+    return _render(request, "document.html", ctx, active="documents", doc=doc)
