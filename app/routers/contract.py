@@ -1,9 +1,20 @@
-"""Expose health and the tenant activation boundary."""
+"""
+Routes du contrat d'integration (AGENT_INTEGRATION_CONTRACT, sections 3 et 6).
+
+    GET  /health
+    POST /tenant/activate
+    POST /tenant/deactivate
+    GET  /tenant/{tenant_id}/status
+    GET  /config-schema
+    POST /exchange/notify          (consomme : facture, commande, expedition)
+
+Toutes les reponses respectent l'enveloppe {status, data, error}.
+"""
 from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Body, Depends, Header
+from fastapi import APIRouter, Body, Depends, Header, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -11,17 +22,38 @@ from ..config import get_settings
 from ..database import get_db
 from ..envelope import AgentError, ok
 from ..models import Document, Tenant, TenantState, utcnow
-from ..security import get_active_tenant, parse_bearer, set_tenant_key, tenant_key_matches
+from ..ratelimit import client_ip
+from ..security import authenticate_api, get_active_tenant, parse_bearer, set_tenant_key, tenant_key_matches
+from ..services import antivirus, jobs
+from ..services.bus import CONSUMED_TYPES, ingest_bus_invoice, ingest_bus_reference
+from ..services.ocr import ocrmypdf_available, tesseract_available
+from ..services.pipeline import purge_tenant
+from ..services.storage import get_storage
 from ..services.tenant_config import public_schema, validate_config
-
 
 router = APIRouter(tags=["Contrat d'integration"])
 STARTED_AT = time.time()
 
 
+def components() -> dict:
+    tesseract_ok, tesseract_info = tesseract_available()
+    storage_ok, storage_info = get_storage().ping()
+    av_ok, av_info = antivirus.ping()
+    return {
+        "ocr": {"ok": tesseract_ok, "detail": tesseract_info},
+        # Composant facultatif : "None" = non installe (affiche en neutre, pas en erreur).
+        "pdfa": {"ok": True if ocrmypdf_available() else None,
+                 "detail": "OCRmyPDF" if ocrmypdf_available() else "non installe (PDF cherchable standard)"},
+        "stockage": {"ok": storage_ok, "detail": storage_info},
+        "antivirus": {"ok": av_ok, "detail": av_info},
+        "file_traitement": {"ok": True, "detail": f"{jobs.queue_size()} document(s) en file"},
+    }
+
+
 @router.get("/health")
 def health():
-    return ok({"uptime_seconds": int(time.time() - STARTED_AT), "version": get_settings().agent_version})
+    return ok({"uptime_seconds": int(time.time() - STARTED_AT), "version": get_settings().agent_version,
+               "composants": components()})
 
 
 @router.post("/tenant/activate")
@@ -71,12 +103,8 @@ def deactivate(
     if not tenant_key_matches(tenant, parse_bearer(authorization)):
         raise AgentError("Cle API invalide pour ce tenant", 403)
 
-    from sqlalchemy import delete
-
-    db.execute(delete(Document).where(Document.tenant_id == tenant.id))
-    db.delete(tenant)
-    db.commit()
-    return ok({"deactivated": True, "data_purged": True})
+    report = purge_tenant(db, tenant)
+    return ok({"deactivated": True, "data_purged": report["stockage_purge"], **report})
 
 
 @router.get("/tenant/{tenant_id}/status")
@@ -99,3 +127,28 @@ def config_schema():
     return ok(public_schema())
 
 
+@router.post("/exchange/notify")
+def exchange_notify(
+    request: Request,
+    body: dict = Body(...),
+    authorization: str | None = Header(None),
+    x_tenant_id: str | None = Header(None, alias="X-Tenant-Id"),
+    db: Session = Depends(get_db),
+):
+    tenant = authenticate_api(db, x_tenant_id, authorization, client_ip(request))
+    object_type = body.get("object_type")
+    if object_type not in CONSUMED_TYPES:
+        # Type non consomme : ignore sans erreur (robustesse face aux evolutions du registre).
+        return ok({"processed": False, "raison": f"type '{object_type}' non consomme par DocVault"})
+
+    try:
+        version = int(body.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    external_id = str(body.get("external_id") or "")
+    payload = body.get("payload") or {}
+    if object_type == "facture":
+        doc, action = ingest_bus_invoice(db, tenant, external_id, version, payload)
+        return ok({"processed": True, "action": action, "document_id": doc.id, "reference": doc.reference})
+    obj, action = ingest_bus_reference(db, tenant, object_type, external_id, version, payload)
+    return ok({"processed": True, "action": action, "object_type": object_type, "external_id": obj.external_id})
