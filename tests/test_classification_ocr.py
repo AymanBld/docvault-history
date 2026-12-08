@@ -1,12 +1,26 @@
-"""Classement et lecture OCR des documents francais et anglais."""
+"""Classement des factures et contrats scannes (francais / anglais), y compris de mauvaise qualite.
+
+Cause du probleme "mes factures et contrats finissent dans Autre document" :
+  * aucun mot-cle anglais (invoice, agreement...) : un contrat anglais parfaitement lu tombait dans "autre" ;
+  * l'arabe active par defaut sur une page latine : sur un scan pale, Tesseract inventait des caracteres arabes ;
+  * scans pales / photos / pages couchees mal pretraites ;
+  * le seuil minimal renvoyait vers "autre" des que l'OCR abimait un mot-titre ;
+  * une couche texte parasite ("Scanned with ...") etait crue a la place de l'OCR.
+"""
 from __future__ import annotations
 
 import pymupdf as fitz
 import pytest
 
 from app.services.classifier import WEAK_CONFIDENCE_CAP, classify, repair_ocr_text
-from tests.conftest import CONTRACT_EN_TEXT, CONTRACT_TEXT, INVOICE_EN_TEXT, INVOICE_TEXT
-from app.services.ocr import _langs_for_page, detect_language, native_text_quality, split_langs, to_pdf_bytes
+from app.services.ocr import (
+    _langs_for_page, detect_language, native_text_quality, split_langs, to_pdf_bytes,
+)
+from tests.conftest import (
+    CONTRACT_EN_TEXT, CONTRACT_TEXT, INVOICE_EN_TEXT, INVOICE_TEXT, make_degraded_scan, make_text_pdf,
+)
+
+# ------------------------------------------------------------- classifieur seul
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -61,6 +75,9 @@ def test_french_documents_still_classified():
     assert classify(CONTRACT_EN_TEXT).subcategory == "contrat_prestation"
 
 
+# ---------------------------------------------------------------- OCR : unitaire
+
+
 def test_script_routing_avoids_arabic_on_latin_pages():
     assert split_langs("fra+eng+ara") == ("fra+eng", "ara+fra+eng")
     assert split_langs("fra+eng") == ("fra+eng", None)
@@ -87,3 +104,32 @@ def test_small_photo_is_scaled_to_a4_page():
     Image.new("RGB", (1100, 1550), "white").save(buf, "JPEG")
     pdf = fitz.open(stream=to_pdf_bytes(buf.getvalue(), "image/jpeg"), filetype="pdf")
     assert abs(pdf[0].rect.width - 595) < 2  # largeur A4 : le rendu a 300 dpi agrandit la photo
+
+
+# --------------------------------------------------- chaine complete (Tesseract)
+
+
+@pytest.mark.parametrize("text,kind,expected", [
+    (INVOICE_TEXT, "pale", "facture"),
+    (CONTRACT_TEXT, "pale", "contrat"),
+    (INVOICE_EN_TEXT, "photo", "facture"),
+    (CONTRACT_EN_TEXT, "photo", "contrat"),
+    (INVOICE_EN_TEXT, "rot90", "facture"),
+    (CONTRACT_TEXT, "rot90", "contrat"),
+    (INVOICE_TEXT, "junk_layer", "facture"),
+    (CONTRACT_EN_TEXT, "junk_layer", "contrat"),
+])
+def test_degraded_scans_are_classified(tenant, text, kind, expected):
+    content, mime = make_degraded_scan(text, kind)
+    name = "scan.jpg" if mime == "image/jpeg" else "scan.pdf"
+    r = tenant.upload(name, content, mime)
+    assert r.status_code == 200, r.text
+    doc = tenant.get(r.json()["data"]["acceptes"][0]["id"])
+    assert doc["categorie"] == expected, (kind, doc["categorie"], doc["ocr"])
+    assert doc["ocr"]["methode"] == "ocr"
+    assert doc["ocr"]["confiance"] >= 60, doc["ocr"]
+
+
+def test_native_english_invoice_is_archived(tenant):
+    doc = tenant.get(tenant.upload("inv.pdf", make_text_pdf(INVOICE_EN_TEXT)).json()["data"]["acceptes"][0]["id"])
+    assert doc["categorie"] == "facture" and doc["langue"] == "en"

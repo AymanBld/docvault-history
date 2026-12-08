@@ -14,6 +14,13 @@ def assert_envelope(body: dict, status: str = "ok"):
         assert isinstance(body["error"], str) and body["error"]
 
 
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert_envelope(body)
+    assert isinstance(body["data"]["uptime_seconds"], int)
+    assert body["data"]["composants"]["ocr"]["ok"] is True
 
 
 def test_config_schema_is_json_schema(client):
@@ -32,6 +39,16 @@ def test_activate_requires_headers(client):
     assert_envelope(r.json(), "error")
 
 
+def test_activate_status_and_config(client, make_tenant):
+    t = make_tenant({"seuil_confiance": 0.8, "champ_inconnu": 1})
+    body = client.get(f"/tenant/{t.id}/status").json()
+    assert_envelope(body)
+    assert body["data"]["state"] == "running"
+    assert "documents" not in body["data"]  # statistiques reservees au detenteur de la cle
+    body = client.get(f"/tenant/{t.id}/status", headers=t.headers).json()
+    assert "documents" in body["data"]
+    settings = client.get("/api/v1/settings", headers=t.headers).json()["data"]["valeurs"]
+    assert settings["seuil_confiance"] == 0.8 and "champ_inconnu" not in settings
 
 
 def test_activate_with_invalid_config_is_rejected(client):
@@ -47,8 +64,35 @@ def test_status_unknown_tenant(client):
     assert body["data"]["state"] == "inactive"
 
 
+def test_reactivation_rotates_key(client, tenant):
+    old_headers = dict(tenant.headers)
+    new_key = "tak_nouvelle_cle"
+    r = client.post("/tenant/activate", headers={"Authorization": f"Bearer {new_key}", "X-Tenant-Id": tenant.id}, json={})
+    assert r.json()["data"]["activated"] is True
+    assert client.get("/api/v1/stats", headers=old_headers).status_code == 403
+    assert client.get("/api/v1/stats", headers={"Authorization": f"Bearer {new_key}", "X-Tenant-Id": tenant.id}).status_code == 200
 
 
+def test_deactivate_purges_everything(client, tenant, invoice_pdf):
+    doc = tenant.upload("facture.pdf", invoice_pdf).json()["data"]["acceptes"][0]
+    detail = client.post(f"/api/v1/documents/{doc['id']}/archive", headers=tenant.headers).json()["data"]
+    assert detail["statut"] == "archive"
+    archive_path = detail["archive"]["chemin"]
+
+    from app.services.storage import get_storage
+    assert get_storage().exists(archive_path)
+
+    r = client.post("/tenant/deactivate", headers=tenant.headers)
+    body = r.json()
+    assert_envelope(body)
+    assert body["data"]["deactivated"] is True and body["data"]["data_purged"] is True
+    assert body["data"]["documents_supprimes"] == 1
+
+    with SessionLocal() as db:
+        assert db.query(Document).filter_by(tenant_id=tenant.id).count() == 0
+    assert not get_storage().exists(archive_path)
+    assert client.get(f"/tenant/{tenant.id}/status").json()["data"]["state"] == "inactive"
+    assert client.get("/api/v1/stats", headers=tenant.headers).status_code == 403
 
 
 def test_deactivate_wrong_key_refused(client, tenant):
