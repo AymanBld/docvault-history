@@ -1,8 +1,19 @@
-"""Serve DocVault with a persistent tenant and session boundary."""
+"""
+Agent metier DocVault - gestion documentaire (GED) pour la plateforme multi-agents.
+
+Lancement local :
+    uvicorn app.main:app --port 8090
+
+Documentation interactive de l'API : http://localhost:8090/docs
+Interface web                       : http://localhost:8090/ui
+"""
+from __future__ import annotations
+
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
@@ -10,28 +21,70 @@ from starlette.middleware.sessions import SessionMiddleware
 from .config import get_settings
 from .database import init_db
 from .envelope import install_exception_handlers
-from .routers import contract, documents, ui
+from .routers import admin, business, contract, documents, ui
+from .services import jobs, scheduler
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+CSP = (
+    "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; "
+    "frame-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; "
+    "manifest-src 'self'; worker-src 'self'"
+)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    jobs.recover()  # documents restes "en traitement" apres un arret : remis en file
+    scheduler.start()
     yield
+    scheduler.stop()
+    jobs.shutdown()
 
 
-settings = get_settings()
-app = FastAPI(title="DocVault", version=settings.agent_version, lifespan=lifespan)
-app.add_middleware(
-    SessionMiddleware, secret_key=settings.session_secret, session_cookie="docvault_session",
-    max_age=8 * 3600, same_site="lax", https_only=settings.session_https_only,
-)
-install_exception_handlers(app)
-app.include_router(contract.router)
-app.include_router(documents.router)
-app.mount("/static", StaticFiles(directory=Path(__file__).resolve().parent / "static"), name="static")
-app.include_router(ui.router)
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="DocVault - Agent de gestion documentaire",
+        description=(
+            "Agent metier de la filiere automatisation metier : numerisation OCR (Tesseract) des PDF et images, "
+            "classification (factures, contrats, documents administratifs...), extraction des mentions "
+            "algeriennes (NIF, NIS, RC, TVA, lignes de facture...), archivage integre dans Nextcloud, recherche "
+            "multicritere et en langage naturel, circuit d'approbation, analyses des documents."
+        ),
+        version=settings.agent_version,
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        SessionMiddleware, secret_key=settings.session_secret, session_cookie="docvault_session",
+        max_age=8 * 3600, same_site="lax", https_only=settings.session_https_only,
+    )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith(("/ui", "/static", "/partage", "/admin")) or path in ("/", "/sw.js"):
+            response.headers.setdefault("Content-Security-Policy", CSP)
+            response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+            response.headers.setdefault("Referrer-Policy", "no-referrer" if path.startswith("/partage") else "same-origin")
+            response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+    install_exception_handlers(app)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    for module in (contract, documents, business, admin, ui):
+        app.include_router(module.router)
+
+    @app.get("/", include_in_schema=False)
+    def root():
+        return RedirectResponse("/ui", status_code=307)
+
+    return app
 
 
-@app.get("/", include_in_schema=False)
-def root():
-    return RedirectResponse("/ui", status_code=307)
+app = create_app()
