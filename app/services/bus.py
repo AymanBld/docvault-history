@@ -50,6 +50,40 @@ def ingest_bus_reference(db: Session, tenant: Tenant, object_type: str, external
     return obj, action
 
 
+def matching_for(db: Session, doc: Document) -> dict | None:
+    """Rapprochement commande / expedition / facture pour une facture ayant une reference de commande."""
+    if doc.category != "facture":
+        return None
+    ref = (doc.fields or {}).get("reference_commande")
+    if not ref:
+        return None
+    objects = db.execute(select(BusObject).where(BusObject.tenant_id == doc.tenant_id)).scalars().all()
+    commande = next((o for o in objects if o.object_type == "commande" and
+                     (o.external_id == ref or o.payload.get("numero_commande") == ref)), None)
+    expedition = next((o for o in objects if o.object_type == "expedition" and o.payload.get("reference_commande") == ref), None)
+    result: dict = {"reference_commande": ref, "commande": None, "expedition": None, "ecarts": []}
+    if commande:
+        p = commande.payload
+        result["commande"] = {"numero": p.get("numero_commande") or commande.external_id, "statut": p.get("statut"),
+                              "montant_total_ht": p.get("montant_total_ht"), "client": (p.get("client") or {}).get("nom")
+                              if isinstance(p.get("client"), dict) else p.get("client")}
+        ht_commande, ht_facture = p.get("montant_total_ht"), (doc.fields or {}).get("montant_ht")
+        if ht_commande is not None and ht_facture is not None and abs(float(ht_commande) - float(ht_facture)) > 1:
+            result["ecarts"].append(f"Montant HT facture ({ht_facture}) different de la commande ({ht_commande})")
+    else:
+        result["ecarts"].append("Commande non recue sur le bus")
+    if expedition:
+        p = expedition.payload
+        result["expedition"] = {"numero": p.get("numero_expedition") or expedition.external_id,
+                                "statut": p.get("statut"), "transporteur": p.get("transporteur")}
+        if p.get("statut") not in ("livree", None):
+            result["ecarts"].append(f"Expedition non livree (statut : {p.get('statut')})")
+    else:
+        result["ecarts"].append("Expedition non recue sur le bus")
+    result["concordant"] = not result["ecarts"]
+    return result
+
+
 def ingest_bus_invoice(db: Session, tenant: Tenant, external_id: str, version: int, payload: dict) -> tuple[Document, str]:
     """Archive (ou met a jour) une facture publiee sur le bus. Retourne (document, action)."""
     if not external_id:
@@ -130,5 +164,15 @@ def ingest_bus_invoice(db: Session, tenant: Tenant, external_id: str, version: i
         doc.error = f"Archivage differe : {exc.message}"
         action = "en_attente_archivage"
 
+    # Rapprochement avec une facture scannee deja connue
+    twin = db.execute(select(Document).where(
+        Document.tenant_id == tenant.id, Document.source != DocSource.BUS.value,
+        Document.category == "facture", Document.doc_number == numero,
+    )).scalars().first()
+    if twin is not None:
+        doc.related_document_id = twin.id
+        twin.related_document_id = doc.id
+        if statut:
+            twin.fields = {**(twin.fields or {}), "statut_paiement": statut}
     db.commit()
     return doc, action

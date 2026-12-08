@@ -43,6 +43,7 @@ from ..envelope import AgentError, ok
 from ..models import DocStatus, Document
 from ..security import TenantContext, require_tenant
 from ..services import jobs, lifecycle, pipeline, sharing, viewer
+from ..services.bus import matching_for
 from ..services.classifier import CATEGORIES
 from ..services.search import (
     SearchQuery, document_detail, document_summary, search_documents, snippet,
@@ -241,6 +242,11 @@ def locate(document_id: str, champ: str | None = None, valeur: str | None = None
 def integrity(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
     return ok(pipeline.verify_integrity(db, _doc(db, ctx, document_id), ctx.actor))
 
+
+
+@router.get("/documents/{document_id}/matching")
+def matching(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    return ok(matching_for(db, _doc(db, ctx, document_id)))
 
 
 @router.post("/documents/{document_id}/workflow")
