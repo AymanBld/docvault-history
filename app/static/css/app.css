@@ -313,6 +313,42 @@ textarea { resize: vertical; min-height: 72px; }
 [dir="rtl"] .switch input:checked + span::before { transform: translateX(-18px); }
 .switch input:focus-visible + span { box-shadow: var(--ring); }
 
+/* ---------------------------------------------------------------- Upload */
+.dropzone { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 44px 20px; border: 2px dashed var(--border-strong);
+  border-radius: var(--radius); background: var(--surface-2); text-align: center; transition: all .2s; }
+.dropzone.drag, body.dragging .dropzone { border-color: var(--primary); background: var(--primary-soft); }
+.dropzone input[type="file"] { display: none; }
+.dz-icon { width: 60px; height: 60px; border-radius: 18px; display: grid; place-items: center; background: var(--surface); color: var(--primary);
+  box-shadow: var(--shadow); }
+.dz-icon svg { width: 28px; height: 28px; }
+.dropzone strong { font-size: 16px; }
+.drop-overlay { position: fixed; inset: 0; z-index: 90; display: none; place-items: center; background: color-mix(in srgb, var(--primary) 12%, transparent);
+  backdrop-filter: blur(2px); border: 3px dashed var(--primary); }
+body.dragging .drop-overlay { display: grid; }
+.drop-overlay div { background: var(--surface); padding: 22px 30px; border-radius: var(--radius); box-shadow: var(--shadow-lg); font-weight: 650; font-size: 16px;
+  display: flex; gap: 12px; align-items: center; color: var(--primary-ink); }
+.pipeline { list-style: none; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 0; margin: 16px 0 0; }
+.pipeline li { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: var(--text-2); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px 11px; }
+.pipeline span { width: 22px; height: 22px; border-radius: 50%; background: var(--primary-soft); color: var(--primary-ink); font-weight: 700;
+  display: grid; place-items: center; font-size: 12px; flex-shrink: 0; }
+.queue { list-style: none; margin: 0; padding: 0; }
+.queue-item { display: flex; gap: 14px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--border); }
+.queue-item:last-child { border: 0; }
+.qi-icon { width: 40px; height: 40px; border-radius: 11px; background: var(--primary-soft); color: var(--primary); display: grid; place-items: center; flex-shrink: 0; }
+.qi-body { flex: 1; min-width: 0; }
+.qi-title { display: flex; gap: 10px; align-items: baseline; }
+.qi-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.qi-steps { display: flex; gap: 6px; margin: 7px 0 5px; flex-wrap: wrap; }
+.qi-steps span { font-size: 11.5px; padding: 2px 9px; border-radius: 99px; background: var(--surface-3); color: var(--muted); display: inline-flex; gap: 5px; align-items: center; }
+.qi-steps span.doing { background: var(--info-soft); color: var(--info); }
+.qi-steps span.done { background: var(--success-soft); color: var(--success); }
+.qi-steps span.fail { background: var(--danger-soft); color: var(--danger); }
+.qi-steps span.wait { background: var(--warning-soft); color: var(--warning); }
+.qi-result { font-size: 12.5px; color: var(--text-2); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.queue-item.error .qi-icon { background: var(--danger-soft); color: var(--danger); }
+.queue-item.success .qi-icon { background: var(--success-soft); color: var(--success); }
+
 /* ------------------------------------------------------ Dialogs & palette */
 dialog { border: 1px solid var(--border); border-radius: 16px; padding: 0; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg);
   width: min(520px, calc(100vw - 32px)); }

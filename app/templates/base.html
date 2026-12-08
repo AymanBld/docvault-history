@@ -21,6 +21,7 @@
       <span class="brand-text"><strong>DocVault</strong><small>{{ t("Gestion documentaire") }}</small></span>
     </a>
     <nav class="nav">
+      <a href="/ui/importer" class="{{ 'active' if active == 'upload' }}"><svg><use href="#i-upload"/></svg>{{ t("Numériser / importer") }}</a>
       <a href="/ui/documents" class="{{ 'active' if active == 'documents' }}"><svg><use href="#i-folder"/></svg>{{ t("Documents") }}
         {% if nav_counts and nav_counts.a_valider %}<span class="count" title="{{ t('À valider') }}">{{ nav_counts.a_valider }}</span>{% endif %}</a>
     </nav>
@@ -49,6 +50,7 @@
           </div>
         </details>
         <button class="icon-btn" type="button" data-open-shortcuts title="{{ t('Raccourcis clavier') }}" aria-label="{{ t('Raccourcis clavier') }}"><svg><use href="#i-keyboard"/></svg></button>
+        <a class="btn btn-primary" href="/ui/importer"><svg><use href="#i-upload"/></svg><span>{{ t("Importer") }}</span></a>
       </div>
     </header>
     <main class="content" id="content">
@@ -62,6 +64,7 @@
     <input type="text" id="palette-input" placeholder="{{ t('Tapez une recherche ou une commande… ex. « factures de baraka en mars 2026 »') }}" autocomplete="off">
     <kbd>Esc</kbd></div>
   <ul class="palette-list" id="palette-list" role="listbox">
+    <li data-href="/ui/importer" data-k="importer numeriser scanner upload"><svg><use href="#i-upload"/></svg>{{ t("Numériser / importer") }}<small>G I</small></li>
     <li data-href="/ui/documents" data-k="documents recherche"><svg><use href="#i-folder"/></svg>{{ t("Documents") }}<small>G L</small></li>
     <li data-action="theme" data-k="theme sombre clair dark"><svg><use href="#i-moon"/></svg>{{ t("Changer de thème") }}</li>
   </ul>
@@ -73,6 +76,7 @@
     <button class="icon-btn" data-close-dialog aria-label="{{ t('Fermer') }}"><svg><use href="#i-x"/></svg></button></div>
   <div class="dialog-body shortcuts">
     <span>{{ t("Rechercher / commandes") }}</span><span><kbd>Ctrl</kbd> <kbd>K</kbd> · <kbd>/</kbd></span>
+    <span>{{ t("Importer des documents") }}</span><span><kbd>G</kbd> <kbd>I</kbd></span>
     <span>{{ t("Liste des documents") }}</span><span><kbd>G</kbd> <kbd>L</kbd></span>
     <span>{{ t("Afficher cette aide") }}</span><span><kbd>?</kbd></span>
   </div>

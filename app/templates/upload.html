@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{{ t("Numériser / importer") }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ t("Numériser et archiver") }}</h1>
+    <p>{{ t("Déposez des PDF natifs ou scannés.") }}</p>
+  </div>
+</div>
+
+<section class="card">
+  <div class="dropzone" id="dropzone">
+    <span class="dz-icon"><svg><use href="#i-upload"/></svg></span>
+    <strong>{{ t("Glissez-déposez vos fichiers ici") }}</strong>
+    <span class="muted">PDF · {{ t("20 fichiers maximum, 25 Mo par fichier") }}</span>
+    <div class="actions">
+      <label class="btn btn-primary"><svg><use href="#i-folder"/></svg>{{ t("Parcourir") }}
+        <input type="file" id="file-input" multiple accept="application/pdf"></label>
+    </div>
+    <label class="field dz-tags"><span>{{ t("Étiquettes à appliquer (facultatif)") }}</span>
+      <input type="text" id="upload-tags" placeholder="{{ t('ex. 2026, chantier-blida') }}"></label>
+  </div>
+
+  <ol class="pipeline">
+    <li><span>1</span>{{ t("Dépôt, antivirus et empreinte SHA-256") }}</li>
+    <li><span>2</span>{{ t("Lecture / OCR") }} ({{ config.langues_ocr }})</li>
+    <li><span>3</span>{{ t("Classification") }}</li>
+    <li><span>4</span>{{ t("Extraction et contrôles") }}</li>
+    <li><span>5</span>{{ t("Archivage automatique") if config.archivage_automatique else t("Archivage après validation") }}</li>
+  </ol>
+</section>
+
+<section class="card section hidden" id="queue-card">
+  <div class="card-head"><h2>{{ t("Traitement en cours") }}</h2><span class="muted" id="queue-summary"></span></div>
+  <ul class="queue" id="queue"></ul>
+</section>
+
+<template id="queue-item">
+  <li class="queue-item">
+    <span class="qi-icon"><svg><use href="#i-file"/></svg></span>
+    <div class="qi-body">
+      <div class="qi-title"><strong class="qi-name"></strong><span class="qi-size muted small"></span></div>
+      <div class="qi-steps">
+        <span data-step="upload">{{ t("Dépôt") }}</span><span data-step="ocr">OCR</span><span data-step="classify">{{ t("Classification") }}</span><span data-step="archive">{{ t("Archivage") }}</span>
+      </div>
+      <div class="qi-result"></div>
+    </div>
+    <div class="qi-status"></div>
+  </li>
+</template>
+{% endblock %}
