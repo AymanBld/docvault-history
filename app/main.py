@@ -21,7 +21,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .config import get_settings
 from .database import init_db
 from .envelope import install_exception_handlers
-from .routers import admin, business, contract, documents, ui
+from .routers import admin, business, contract, documents, public, ui
 from .services import jobs, scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
@@ -77,7 +77,7 @@ def create_app() -> FastAPI:
 
     install_exception_handlers(app)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-    for module in (contract, documents, business, admin, ui):
+    for module in (contract, documents, business, admin, public, ui):
         app.include_router(module.router)
 
     @app.get("/", include_in_schema=False)

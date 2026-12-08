@@ -219,8 +219,22 @@
         status.innerHTML = `<span class="badge badge-danger">${escapeHtml(T("Erreur"))}</span>`;
         return;
       }
-      setStep(item, "ocr", "done");
-      status.textContent = doc.statut === "archive" ? T("Archivé") : T("À valider");
+      setStep(item, "ocr", "done"); setStep(item, "classify", "done");
+      const chip = document.createElement("span"); chip.className = `chip chip-${doc.categorie}`; chip.textContent = doc.categorie_libelle;
+      result.append(chip);
+      const bits = [];
+      if (doc.confiance != null) bits.push(`${Math.round(doc.confiance * 100)} %`);
+      if (doc.numero) bits.push(`n° ${doc.numero}`);
+      if (doc.montant_affiche) bits.push(doc.montant_affiche);
+      bits.push(`${doc.metadonnees_nombre} métadonnées`);
+      result.append(" " + bits.join(" · "));
+      if (doc.statut === "archive") {
+        setStep(item, "archive", "done"); item.classList.add("success");
+        status.innerHTML = `<span class="badge badge-success"><svg><use href="#i-check"/></svg>${escapeHtml(T("Archivé"))}</span>`;
+      } else {
+        setStep(item, "archive", "wait");
+        status.innerHTML = `<a class="btn btn-sm btn-secondary" href="/ui/documents/${doc.id}">${escapeHtml(T("Valider →"))}</a>`;
+      }
     };
 
     async function processOne(file, item) {
@@ -261,7 +275,7 @@
       });
     }
 
-    ["#file-input"].forEach((sel) => {
+    ["#file-input", "#camera-input"].forEach((sel) => {
       const input = $(sel);
       if (input) input.addEventListener("change", () => { handle(input.files); input.value = ""; });
     });
@@ -278,18 +292,312 @@
     window.addEventListener("drop", (e) => { e.preventDefault(); depth = 0; document.body.classList.remove("dragging"); if (e.dataTransfer?.files?.length) handle(e.dataTransfer.files); });
   }
 
+  // ------------------------------------------- Liste : sélection et actions groupées
+  function initBulk() {
+    const scope = $("[data-bulk-scope]"), bar = $("#bulkbar");
+    if (!scope || !bar) return;
+    const boxes = () => $$("input[data-select]", scope);
+    const selected = () => boxes().filter((b) => b.checked).map((b) => b.value);
+    const refresh = () => {
+      const ids = selected();
+      $("#bulk-count").textContent = ids.length;
+      bar.classList.toggle("hidden", !ids.length);
+      boxes().forEach((b) => b.closest("tr").classList.toggle("selected", b.checked));
+    };
+    scope.addEventListener("change", (e) => {
+      if (e.target.matches("[data-select-all]")) boxes().forEach((b) => (b.checked = e.target.checked));
+      refresh();
+    });
+    $("[data-bulk-clear]", bar).addEventListener("click", () => { boxes().forEach((b) => (b.checked = false)); $("[data-select-all]", scope).checked = false; refresh(); });
+    $$("[data-bulk]", bar).forEach((btn) => btn.addEventListener("click", busy(btn, async () => {
+      const ids = selected();
+      if (!ids.length) return toast(T("Sélectionnez au moins un document"));
+      const action = btn.dataset.bulk;
+      const body = { ids, action };
+      if (action === "etiqueter") {
+        const value = await confirmDialog("Étiquettes à ajouter aux documents sélectionnés", { inputLabel: "Étiquettes (séparées par des virgules)" });
+        if (!value) return;
+        body.etiquettes = value.split(",").map((s) => s.trim()).filter(Boolean);
+      } else if (action === "supprimer" && !(await confirmDialog(`Supprimer définitivement ${ids.length} document(s) non archivé(s) ?`, { danger: true, okLabel: "Supprimer" }))) return;
+      else if (action === "archiver" && !(await confirmDialog(`Valider et archiver ${ids.length} document(s) ? Ils deviendront non modifiables.`))) return;
+      const res = await api("POST", "/api/v1/documents/bulk", body);
+      toast(`${res.traites.length} traité(s)${res.erreurs.length ? `, ${res.erreurs.length} en erreur : ${res.erreurs[0].erreur}` : ""}`, res.erreurs.length ? "error" : "success", 6000);
+      setTimeout(() => location.reload(), 900);
+    })));
+  }
+
+  /** Mise à jour en direct (Server-Sent Events) des documents affichés. */
+  function initLiveUpdates() {
+    const rows = $$("tr[data-doc-id]");
+    if (!rows.length || !window.EventSource) return;
+    const ids = new Set(rows.map((r) => r.dataset.docId));
+    const pending = rows.some((r) => r.dataset.status === "en_traitement");
+    if (!pending) return;
+    const source = new EventSource("/api/v1/events");
+    source.addEventListener("documents", (e) => {
+      let docs = [];
+      try { docs = JSON.parse(e.data); } catch { return; }
+      if (docs.some((d) => ids.has(d.id) && d.statut !== "en_traitement")) {
+        source.close();
+        if (!$$("input[data-select]:checked").length) { toast(T("Traitement terminé"), "success", 1800); setTimeout(() => location.reload(), 900); }
+      }
+    });
+  }
+
   // ------------------------------------------------------ Fiche document
   function initDocument() {
     const head = $("#doc-head");
     if (!head) return;
-    if ($("[data-poll-document]")) {
-      pollDocument(head.dataset.docId).then(() => location.reload()).catch(() => {});
+    const id = head.dataset.docId, reference = head.dataset.reference;
+    const form = $("#meta-form");
+
+    const poll = $("[data-poll-document]");
+    if (poll) pollDocument(id).then(() => location.reload()).catch(() => {});
+
+    // --- Visionneuse
+    const viewer = $("#viewer"), img = $("#viewer-img"), pageBox = $("#viewer-page");
+    let page = 1, zoom = 1.5, fit = true;
+    pageBox.classList.add("fit");
+    const pages = parseInt(viewer.dataset.pages || "1", 10) || 1;
+    const showPage = (n, highlights = []) => {
+      page = Math.min(Math.max(1, n), pages);
+      $("#viewer-pageinfo").textContent = `${page} / ${pages}`;
+      $$(".hl", pageBox).forEach((h) => h.remove());
+      const draw = () => highlights.filter((z) => z.page === page).forEach((z) => {
+        const el = document.createElement("span"); el.className = "hl";
+        el.style.left = `${z.x * 100}%`; el.style.top = `${z.y * 100}%`; el.style.width = `${z.l * 100}%`; el.style.height = `${z.h * 100}%`;
+        pageBox.appendChild(el);
+        if (highlights[0] === z) el.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+      });
+      const src = `/api/v1/documents/${id}/pages/${page}?zoom=${zoom}`;
+      if (img.getAttribute("src") !== src) { img.onload = draw; img.src = src; } else draw();
+    };
+    if (viewer) {
+      img.onerror = () => { pageBox.replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "Aperçu indisponible" })); };
+      showPage(1);
+      $$("[data-viewer]", viewer).forEach((b) => b.addEventListener("click", () => {
+        const a = b.dataset.viewer;
+        if (a === "prev") showPage(page - 1);
+        if (a === "next") showPage(page + 1);
+        if (a === "zoom-in") { if (fit) { fit = false; } else { zoom = Math.min(2.6, zoom + 0.25); } pageBox.classList.toggle("fit", fit); showPage(page); }
+        if (a === "zoom-out") { if (!fit && zoom <= 1.5) { fit = true; } else { zoom = Math.max(1, zoom - 0.25); } pageBox.classList.toggle("fit", fit); showPage(page); }
+      }));
+    }
+    $$("[data-locate]").forEach((btn) => btn.addEventListener("click", busy(btn, async (e) => {
+      e.preventDefault();
+      const res = await api("GET", `/api/v1/documents/${id}/locate?champ=${encodeURIComponent(btn.dataset.locate)}`);
+      if (!res.zones.length) return toast("Valeur introuvable telle quelle dans le document (lecture OCR ou format différent).");
+      showPage(res.zones[0].page, res.zones);
+    })));
+
+    // --- Suivi des modifications
+    const cat = $("#category-select"), saveButton = $("#save-metadata");
+    const editButton = $('[data-action="edit-metadata"]'), editNote = $("#metadata-edit-note");
+    const newField = $("#new-field-key"), added = $("#metadata-added");
+    const originalOptions = newField ? Array.from(newField.options, (opt) => opt.cloneNode(true)) : [];
+    const changed = () => $$(".meta-field .changed", form);
+    const categoryChanged = () => cat && cat.value !== cat.dataset.initial;
+    const pending = () => changed().length + (categoryChanged() ? 1 : 0);
+    const updateCount = () => {
+      const count = pending();
+      const badge = $("#changes-count");
+      if (badge) badge.textContent = count ? `${T("Modifications en attente")} · ${count}` : "";
+      if (saveButton) saveButton.disabled = !count;
+    };
+    if (form) {
+      $$("[name]", form).forEach((el) => {
+        el.dataset.initial = el.value;
+      });
+      form.addEventListener("input", (event) => {
+        const el = event.target;
+        if (!el.name) return;
+        el.classList.toggle("changed", el.value !== el.dataset.initial);
+        updateCount();
+      });
+      window.addEventListener("beforeunload", (e) => { if (pending()) { e.preventDefault(); e.returnValue = ""; } });
+    }
+    if (cat) {
+      cat.dataset.initial = cat.value;
+      cat.addEventListener("change", () => {
+        cat.classList.toggle("changed", cat.value !== cat.dataset.initial);
+        updateCount();
+        if (cat.value !== cat.dataset.initial) toast("Les métadonnées seront ré-extraites pour la nouvelle catégorie à l'enregistrement.");
+      });
+    }
+    if (newField) newField.addEventListener("change", () => {
+      const key = newField.value;
+      if (!key) return;
+      const wrap = document.createElement("label");
+      wrap.className = "meta-field meta-field-added";
+      const span = document.createElement("span"); span.className = "meta-field-head";
+      span.textContent = newField.options[newField.selectedIndex].textContent;
+      const input = document.createElement("input"); input.name = key; input.dataset.initial = "";
+      input.dir = "auto";
+      wrap.append(span, input);
+      $(".meta-grid", added).appendChild(wrap);
+      added.classList.remove("hidden");
+      input.focus();
+      newField.querySelector(`option[value="${CSS.escape(key)}"]`).remove();
+      newField.value = ""; updateCount();
+    });
+
+    const save = async () => {
+      const body = { metadonnees: {} };
+      changed().forEach((el) => { body.metadonnees[el.name] = el.tagName === "SELECT" ? el.value === "true" : el.value; });
+      if (categoryChanged()) body.categorie = cat.value;
+      if (!Object.keys(body.metadonnees).length && !body.categorie) { toast(T("Aucune modification à enregistrer")); return; }
+      await api("PATCH", `/api/v1/documents/${id}`, body);
+      changed().forEach((el) => el.classList.remove("changed"));
+      if (cat) cat.dataset.initial = cat.value;
+      toast(T("Enregistré"), "success");
+      setTimeout(() => location.reload(), 500);
+    };
+    if (saveButton) form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (form.dataset.locked === "false" && !saveButton.disabled) busy(saveButton, save)().finally(updateCount);
+    });
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && saveButton && form.dataset.locked === "false") {
+        e.preventDefault();
+        if (!saveButton.disabled) form.requestSubmit();
+      }
+    });
+
+    const actions = {
+      "edit-metadata"(btn) {
+        form.dataset.locked = "false";
+        btn.classList.add("hidden");
+        editNote.classList.remove("hidden");
+        ($(".meta-field [name]", form) || newField).focus();
+      },
+      "cancel-metadata"() {
+        form.reset();
+        changed().forEach((el) => el.classList.remove("changed"));
+        $(".meta-grid", added).replaceChildren();
+        added.classList.add("hidden");
+        newField.replaceChildren(...originalOptions.map((opt) => opt.cloneNode(true)));
+        form.dataset.locked = "true";
+        editNote.classList.add("hidden");
+        editButton.classList.remove("hidden");
+        updateCount();
+        editButton.focus();
+      },
+      async archive() {
+        if (pending()) { toast("Enregistrez d'abord vos corrections."); return; }
+        if (!(await confirmDialog(T("Archiver ce document ? Le fichier deviendra non modifiable.")))) return;
+        const doc = await api("POST", `/api/v1/documents/${id}/archive`);
+        toast(`${T("Document archivé")} (${doc.archive.stockage})`, "success");
+        setTimeout(() => location.reload(), 600);
+      },
+      async reprocess() { await api("POST", `/api/v1/documents/${id}/reprocess`); toast("Nouveau traitement lancé"); setTimeout(() => location.reload(), 500); },
+      async split() {
+        if (!(await confirmDialog("Découper ce PDF en plusieurs documents ? Chaque partie sera traitée séparément."))) return;
+        const res = await api("POST", `/api/v1/documents/${id}/split`);
+        toast(`${res.parties.length} documents créés`, "success");
+        setTimeout(() => (location.href = "/ui/documents"), 800);
+      },
+      async delete() {
+        if (!(await confirmDialog(T("Supprimer ce document ? Cette action est définitive."), { danger: true, okLabel: T("Supprimer") }))) return;
+        await api("DELETE", `/api/v1/documents/${id}`); location.href = "/ui/documents";
+      },
+      async integrity() {
+        const r = await api("GET", `/api/v1/documents/${id}/integrity`);
+        const box = $("#integrity-result");
+        box.innerHTML = `<div class="alert ${r.integre ? "alert-success" : "alert-danger"}"><svg><use href="#i-${r.integre ? "shield" : "alert"}"/></svg><div class="alert-body"><strong></strong><br><small class="hash"></small></div></div>`;
+        $("strong", box).textContent = r.integre ? "Intégrité vérifiée" : "Intégrité compromise";
+        $("small", box).textContent = `${r.detail} · SHA-256 ${(r.sha256_calcule || "-").slice(0, 40)}…`;
+        box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      },
+      async "legal-hold"(btn) {
+        const on = btn.dataset.value === "true";
+        const reason = on ? await confirmDialog("Placer ce document sous gel juridique ? Il ne pourra pas être détruit.", { inputLabel: "Motif (litige, contrôle…)" }) : await confirmDialog("Lever le gel juridique ?");
+        if (reason === false) return;
+        await api("POST", `/api/v1/documents/${id}/legal-hold`, { actif: on, motif: typeof reason === "string" ? reason : "" });
+        location.reload();
+      },
+      async destroy() {
+        const value = await confirmDialog(`Destruction définitive (durée de conservation échue). Saisissez la référence ${reference} pour confirmer.`, { inputLabel: "Référence du document", danger: true, okLabel: "Détruire" });
+        if (!value) return;
+        await api("POST", `/api/v1/documents/${id}/destroy`, { confirmation: value.trim() });
+        location.href = "/ui/documents";
+      },
+    };
+    $$("[data-action]").forEach((btn) => {
+      if (!actions[btn.dataset.action]) return;
+      btn.addEventListener("click", busy(btn, () => { btn.closest("details")?.removeAttribute("open"); return actions[btn.dataset.action](btn); }));
+    });
+
+    $$("[data-workflow]").forEach((btn) => btn.addEventListener("click", busy(btn, async () => {
+      let comment = "";
+      if (btn.dataset.workflow === "rejeter") {
+        comment = await confirmDialog("Rejeter cette facture ?", { inputLabel: "Motif du rejet", danger: true, okLabel: "Rejeter" });
+        if (!comment) return;
+      }
+      await api("POST", `/api/v1/documents/${id}/workflow`, { action: btn.dataset.workflow, commentaire: comment });
+      toast(T("Enregistré"), "success"); setTimeout(() => location.reload(), 500);
+    })));
+    $$("[data-revoke]").forEach((btn) => btn.addEventListener("click", busy(btn, async () => {
+      if (!(await confirmDialog("Révoquer ce lien ? Il ne fonctionnera plus immédiatement."))) return;
+      await api("DELETE", `/api/v1/shares/${btn.dataset.revoke}`); location.reload();
+    })));
+
+    const tagsForm = $("#tags-form");
+    if (tagsForm) tagsForm.addEventListener("submit", (e) => { e.preventDefault(); busy($("button", tagsForm), async () => {
+      const tags = $("#tags-input").value.split(",").map((s) => s.trim()).filter(Boolean);
+      await api("PUT", `/api/v1/documents/${id}/tags`, { etiquettes: tags });
+      toast(T("Enregistré"), "success"); setTimeout(() => location.reload(), 500);
+    })(); });
+
+    const commentForm = $("#comment-form");
+    if (commentForm) commentForm.addEventListener("submit", (e) => { e.preventDefault(); busy($("button", commentForm), async () => {
+      const text = $("#comment-text").value.trim();
+      if (!text) return;
+      const c = await api("POST", `/api/v1/documents/${id}/comments`, { texte: text });
+      $("#no-comment")?.remove();
+      const el = document.createElement("div"); el.className = "comment";
+      el.innerHTML = '<span class="avatar"></span><div class="body"><strong></strong> <small></small><p></p></div>';
+      $(".avatar", el).textContent = c.auteur.slice(0, 2); $("strong", el).textContent = c.auteur;
+      $("small", el).textContent = "à l'instant"; $("p", el).textContent = c.texte;
+      $("#comments").appendChild(el); $("#comment-text").value = "";
+    })(); });
+
+    const shareForm = $("#share-form");
+    if (shareForm) shareForm.addEventListener("submit", (e) => { e.preventDefault(); busy($("#share-submit"), async () => {
+      const fd = new FormData(shareForm);
+      const body = { jours: parseInt(fd.get("jours"), 10) || 7, mot_de_passe: fd.get("mot_de_passe") || null,
+        max_telechargements: parseInt(fd.get("max_telechargements"), 10) || null };
+      const link = await api("POST", `/api/v1/documents/${id}/shares`, body);
+      $("#share-url").value = link.url.startsWith("http") ? link.url : location.origin + link.url;
+      $("#share-result").classList.remove("hidden");
+      $("#share-submit").classList.add("hidden");
+      toast("Lien créé", "success");
+      shareForm.closest("dialog").addEventListener("close", () => location.reload(), { once: true });
+    })(); });
+
+    const versionForm = $("#version-form");
+    if (versionForm) versionForm.addEventListener("submit", (e) => { e.preventDefault(); busy($("button[type=submit]", versionForm), async () => {
+      const doc = await api("POST", `/api/v1/documents/${id}/versions`, new FormData(versionForm));
+      toast(`Version ${doc.version} déposée`, "success");
+      setTimeout(() => (location.href = `/ui/documents/${doc.id}`), 600);
+    })(); });
+
+    const filter = $("#ocr-filter"), pre = $("#ocr-text");
+    if (filter && pre) {
+      const original = pre.textContent;
+      filter.addEventListener("input", () => {
+        const term = filter.value.trim();
+        if (term.length < 2) { pre.textContent = original; return; }
+        const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+        pre.innerHTML = escapeHtml(original).replace(re, (m) => `<mark>${m}</mark>`);
+      });
     }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     initGlobal();
     initUpload();
+    initBulk();
+    initLiveUpdates();
     initDocument();
     
   });

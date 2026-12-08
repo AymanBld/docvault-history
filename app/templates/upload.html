@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1>{{ t("Numériser et archiver") }}</h1>
-    <p>{{ t("Déposez des PDF natifs ou scannés.") }}</p>
+    <p>{{ t("Déposez des PDF (natifs ou scannés), des images ou prenez une photo : DocVault lit le texte, classe le document, extrait ses métadonnées puis l'archive.") }}</p>
   </div>
 </div>
 
@@ -12,10 +12,12 @@
   <div class="dropzone" id="dropzone">
     <span class="dz-icon"><svg><use href="#i-upload"/></svg></span>
     <strong>{{ t("Glissez-déposez vos fichiers ici") }}</strong>
-    <span class="muted">PDF · {{ t("20 fichiers maximum, 25 Mo par fichier") }}</span>
+    <span class="muted">PDF, PNG, JPEG, TIFF · {{ t("20 fichiers maximum, 25 Mo par fichier") }}</span>
     <div class="actions">
       <label class="btn btn-primary"><svg><use href="#i-folder"/></svg>{{ t("Parcourir") }}
-        <input type="file" id="file-input" multiple accept="application/pdf"></label>
+        <input type="file" id="file-input" multiple accept="application/pdf,image/png,image/jpeg,image/tiff"></label>
+      <label class="btn btn-secondary"><svg><use href="#i-camera"/></svg>{{ t("Prendre une photo") }}
+        <input type="file" id="camera-input" accept="image/*" capture="environment"></label>
     </div>
     <label class="field dz-tags"><span>{{ t("Étiquettes à appliquer (facultatif)") }}</span>
       <input type="text" id="upload-tags" placeholder="{{ t('ex. 2026, chantier-blida') }}"></label>

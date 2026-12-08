@@ -1,27 +1,91 @@
 {% extends "base.html" %}
+{% from "partials/macros.html" import doc_table with context %}
 {% block title %}{{ t("Documents") }}{% endblock %}
 {% block content %}
-<div class="page-head"><h1>{{ t("Documents") }}</h1></div>
-<form class="card filters" method="get" action="/ui/documents">
-  <label class="field"><span>{{ t("Rechercher") }}</span>
-    <input type="search" name="q" value="{{ query }}" placeholder="{{ t('Référence') }}"></label>
-  <button type="submit" class="btn btn-primary">{{ t("Rechercher") }}</button>
+<div class="page-head">
+  <div>
+    <h1>{{ t("Documents") }}</h1>
+    <p>{{ result.total }} {{ t("résultat(s)") }} · {{ t("recherche en") }} {{ '%.0f' | format(elapsed_ms) }} ms</p>
+  </div>
+  <div class="actions">
+    <a class="btn btn-secondary" href="/api/v1/exports/documents.csv?{{ base_params | urlencode }}"><svg><use href="#i-download"/></svg>{{ t("Exporter (CSV)") }}</a>
+    <a class="btn btn-primary" href="/ui/importer"><svg><use href="#i-upload"/></svg>{{ t("Importer") }}</a>
+  </div>
+</div>
+
+<form class="card" method="get" action="/ui/documents" id="search-form">
+  <div class="filters-main">
+    <label class="field grow"><span>{{ t("Recherche") }}</span>
+      <span class="input-icon"><svg><use href="#i-search"/></svg><input type="search" name="q" value="{{ params.q or '' }}" placeholder="{{ t('Fournisseur, numéro, NIF, texte… ou « factures impayées de baraka en 2026 »') }}" autofocus></span></label>
+    <label class="field"><span>{{ t("Catégorie") }}</span>
+      <select name="categorie"><option value="">{{ t("Toutes") }}</option>
+        {% for c in CATEGORIES.values() %}<option value="{{ c.code }}" {{ 'selected' if params.categorie == c.code }}>{{ t(c.label) }}</option>{% endfor %}</select></label>
+    <label class="field"><span>{{ t("Statut") }}</span>
+      <select name="statut"><option value="">{{ t("Tous") }}</option>
+        {% for code, s in STATUS_LABELS.items() %}<option value="{{ code }}" {{ 'selected' if params.statut == code }}>{{ t(s[0]) }}</option>{% endfor %}</select></label>
+    <label class="field"><span>{{ t("Tri") }}</span>
+      <select name="tri">
+        {% for code, lbl in [('recent','Plus récents'),('ancien','Plus anciens'),('date_doc','Date du document'),('montant','Montant décroissant'),('reference','Référence')] %}
+        <option value="{{ code }}" {{ 'selected' if params.tri == code }}>{{ t(lbl) }}</option>{% endfor %}</select></label>
+    <span class="actions"><button class="btn btn-primary" type="submit"><svg><use href="#i-search"/></svg>{{ t("Rechercher") }}</button>
+      {% if params %}<a class="btn btn-ghost" href="/ui/documents">{{ t("Réinitialiser") }}</a>{% endif %}</span>
+  </div>
+
+  {% if result.interpretation %}
+  <div class="interp"><svg><use href="#i-sparkle"/></svg>{{ t("Interprétation") }} :
+    {% for label in result.interpretation %}<span class="tag">{{ t(label) }}</span>{% endfor %}
+    <a class="small" href="?q={{ params.q | urlencode }}&intelligent=0">{{ t("Recherche littérale") }}</a></div>
+  {% endif %}
+  {% if result.suggestion %}
+  <div class="alert alert-info section"><svg><use href="#i-info"/></svg><div class="alert-body">{{ t("Aucun résultat exact.") }} {{ t("Vouliez-vous dire") }} « <strong>{{ result.suggestion }}</strong> » ? {{ t("Résultats affichés pour cette correction.") }}</div></div>
+  {% endif %}
+
+  <details class="filters-more" {{ 'open' if advanced }}>
+    <summary><svg><use href="#i-filter"/></svg>{{ t("Critères avancés") }}</summary>
+    <div class="filters-grid">
+      <label class="field"><span>{{ t("N° de document") }}</span><input name="numero" value="{{ params.numero or '' }}" placeholder="FAC-2026-0145"></label>
+      <label class="field"><span>NIF</span><input name="nif" value="{{ params.nif or '' }}" inputmode="numeric" placeholder="{{ t('15 ou 20 chiffres') }}"></label>
+      <label class="field"><span>{{ t("Étiquette") }}</span><input name="etiquette" value="{{ params.etiquette or '' }}"></label>
+      <label class="field"><span>{{ t("Date du document (du)") }}</span><input type="date" name="date_min" value="{{ params.date_min or '' }}"></label>
+      <label class="field"><span>{{ t("(au)") }}</span><input type="date" name="date_max" value="{{ params.date_max or '' }}"></label>
+      <label class="field"><span>{{ t("Montant min (DA)") }}</span><input name="montant_min" value="{{ params.montant_min or '' }}" inputmode="decimal"></label>
+      <label class="field"><span>{{ t("Montant max (DA)") }}</span><input name="montant_max" value="{{ params.montant_max or '' }}" inputmode="decimal"></label>
+      <label class="field"><span>{{ t("Sens") }}</span>
+        <select name="sens"><option value="">{{ t("Achats et ventes") }}</option>
+          <option value="achat" {{ 'selected' if params.sens == 'achat' }}>{{ t("Achats") }}</option><option value="vente" {{ 'selected' if params.sens == 'vente' }}>{{ t("Ventes") }}</option></select></label>
+      <label class="field"><span>{{ t("Circuit d'approbation") }}</span>
+        <select name="circuit"><option value="">{{ t("Tous") }}</option>
+          {% for code, lbl in WORKFLOW_LABELS.items() %}<option value="{{ code }}" {{ 'selected' if params.circuit == code }}>{{ t(lbl) }}</option>{% endfor %}</select></label>
+      <label class="field"><span>{{ t("Origine") }}</span>
+        <select name="source"><option value="">{{ t("Toutes") }}</option>
+          {% for code, lbl in SOURCE_LABELS.items() %}<option value="{{ code }}" {{ 'selected' if params.source == code }}>{{ t(lbl) }}</option>{% endfor %}</select></label>
+    </div>
+    <div class="actions section">
+      <label class="checkline"><input type="checkbox" name="doublons" value="1" {{ 'checked' if params.doublons }}>{{ t("Doublons probables uniquement") }}</label>
+      <label class="checkline"><input type="checkbox" name="versions" value="1" {{ 'checked' if params.versions }}>{{ t("Inclure les anciennes versions") }}</label>
+    </div>
+  </details>
 </form>
-<section class="card card-flush section">
-  {% if items %}
-  <div class="table-wrap"><table class="table">
-    <thead><tr><th>{{ t("Référence") }}</th><th>{{ t("Fichier") }}</th><th>{{ t("Statut") }}</th><th>{{ t("Date") }}</th></tr></thead>
-    <tbody>
-      {% for doc in items %}
-      {% set label, color, icon = STATUS_LABELS[doc.status] %}
-      <tr><td><a class="ref" href="/ui/documents/{{ doc.id }}">{{ doc.reference }}</a></td>
-        <td>{{ doc.filename }}</td><td><span class="badge badge-{{ color }}"><svg><use href="#i-{{ icon }}"/></svg>{{ t(label) }}</span></td>
-        <td>{{ doc.created_at | datetime_fr }}</td></tr>
-      {% endfor %}
-    </tbody>
-  </table></div>
-  {% else %}
-  <div class="empty-state"><p>{{ t("Aucun document") }}</p></div>
+
+<section class="card card-flush section" data-bulk-scope>
+  {{ doc_table(result['items'], selectable=True, terms=result.termes) }}
+  {% if result.pages > 1 %}
+  <nav class="pagination">
+    <span>{{ t("Page") }} {{ result.page }} / {{ result.pages }}</span>
+    <span class="actions">
+      {% if result.page > 1 %}<a class="btn btn-secondary btn-sm" href="?{{ base_params | urlencode }}&page={{ result.page - 1 }}">{{ t("Précédent") }}</a>{% endif %}
+      {% if result.page < result.pages %}<a class="btn btn-secondary btn-sm" href="?{{ base_params | urlencode }}&page={{ result.page + 1 }}">{{ t("Suivant") }}</a>{% endif %}
+    </span>
+  </nav>
   {% endif %}
 </section>
+
+<div class="bulkbar hidden" id="bulkbar" role="toolbar" aria-label="{{ t('Actions groupées') }}">
+  <strong id="bulk-count">0</strong> <span>{{ t("sélectionné(s)") }}</span>
+  <button class="btn btn-ghost btn-sm" data-bulk="archiver"><svg><use href="#i-check"/></svg>{{ t("Valider et archiver") }}</button>
+  <button class="btn btn-ghost btn-sm" data-bulk="etiqueter"><svg><use href="#i-tag"/></svg>{{ t("Étiqueter") }}</button>
+  <button class="btn btn-ghost btn-sm" data-bulk="retraiter"><svg><use href="#i-refresh"/></svg>{{ t("Relancer l'OCR") }}</button>
+  {% if ctx.can('delete') %}<button class="btn btn-ghost btn-sm" data-bulk="supprimer"><svg><use href="#i-trash"/></svg>{{ t("Supprimer") }}</button>{% endif %}
+  <button class="btn btn-ghost btn-sm" data-bulk-clear><svg><use href="#i-x"/></svg></button>
+</div>
 {% endblock %}

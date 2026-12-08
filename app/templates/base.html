@@ -25,6 +25,12 @@
       <a href="/ui/documents" class="{{ 'active' if active == 'documents' }}"><svg><use href="#i-folder"/></svg>{{ t("Documents") }}
         {% if nav_counts and nav_counts.a_valider %}<span class="count" title="{{ t('À valider') }}">{{ nav_counts.a_valider }}</span>{% endif %}</a>
     </nav>
+    <div class="nav-section">{{ t("Catégories") }}</div>
+    <nav class="nav nav-compact">
+      {% for c in CATEGORIES.values() if c.code != 'autre' %}
+      <a href="/ui/documents?categorie={{ c.code }}" class="chip-{{ c.code }}"><svg><use href="#i-{{ c.icon }}"/></svg>{{ t(c.label) }}</a>
+      {% endfor %}
+    </nav>
     <div class="sidebar-footer">
       <div class="user-card">
         <span class="avatar">{{ (ctx.user_label or 'U')[:2] }}</span>
@@ -66,6 +72,7 @@
   <ul class="palette-list" id="palette-list" role="listbox">
     <li data-href="/ui/importer" data-k="importer numeriser scanner upload"><svg><use href="#i-upload"/></svg>{{ t("Numériser / importer") }}<small>G I</small></li>
     <li data-href="/ui/documents" data-k="documents recherche"><svg><use href="#i-folder"/></svg>{{ t("Documents") }}<small>G L</small></li>
+    <li data-href="/ui/documents?statut=a_valider" data-k="valider a valider validation"><svg><use href="#i-edit"/></svg>{{ t("Documents à valider") }}</li>
     <li data-action="theme" data-k="theme sombre clair dark"><svg><use href="#i-moon"/></svg>{{ t("Changer de thème") }}</li>
   </ul>
   <div class="palette-hint"><span><kbd>↑</kbd> <kbd>↓</kbd> {{ t("naviguer") }}</span><span><kbd>Entrée</kbd> {{ t("ouvrir / rechercher") }}</span></div>
@@ -78,6 +85,7 @@
     <span>{{ t("Rechercher / commandes") }}</span><span><kbd>Ctrl</kbd> <kbd>K</kbd> · <kbd>/</kbd></span>
     <span>{{ t("Importer des documents") }}</span><span><kbd>G</kbd> <kbd>I</kbd></span>
     <span>{{ t("Liste des documents") }}</span><span><kbd>G</kbd> <kbd>L</kbd></span>
+    <span>{{ t("Enregistrer les corrections (fiche document)") }}</span><span><kbd>Ctrl</kbd> <kbd>S</kbd></span>
     <span>{{ t("Afficher cette aide") }}</span><span><kbd>?</kbd></span>
   </div>
 </dialog>

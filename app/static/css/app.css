@@ -591,5 +591,3 @@ body.auth { background: var(--bg); }
 .auth-panel { justify-content: flex-start; }
 .auth-top { margin-bottom: 0; }
 .auth-card { margin-block: auto; }
-
-.viewer-embedded { display: block; width: 100%; min-height: 65vh; border: 0; }
