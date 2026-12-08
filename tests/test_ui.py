@@ -16,3 +16,12 @@ def test_login_page_has_no_api_key_field(client):
 
 def test_root_redirects_to_ui(client):
     assert client.get("/", follow_redirects=False).headers["location"] == "/ui"
+
+
+def test_other_tenant_document_page_redirects(client, make_tenant, ui_login):
+    a, b = make_tenant(), make_tenant()
+    doc = a.upload("f.pdf", make_text_pdf(INVOICE_TEXT)).json()["data"]["acceptes"][0]
+    with TestClient(app) as browser:
+        ui_login(browser, b)
+        r = browser.get(f"/ui/documents/{doc['id']}", follow_redirects=False)
+        assert r.status_code == 303

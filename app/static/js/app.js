@@ -210,7 +210,7 @@
     const render = (item, doc) => {
       const result = $(".qi-result", item), status = $(".qi-status", item);
       result.replaceChildren();
-      const link = document.createElement("a"); link.href = `/api/v1/documents/${doc.id}/file`; link.className = "ref"; link.textContent = doc.reference;
+      const link = document.createElement("a"); link.href = `/ui/documents/${doc.id}`; link.className = "ref"; link.textContent = doc.reference;
       result.appendChild(link);
       if (doc.statut === "erreur") {
         setStep(item, "ocr", "fail"); setStep(item, "classify", null); setStep(item, "archive", null);
@@ -278,9 +278,19 @@
     window.addEventListener("drop", (e) => { e.preventDefault(); depth = 0; document.body.classList.remove("dragging"); if (e.dataTransfer?.files?.length) handle(e.dataTransfer.files); });
   }
 
+  // ------------------------------------------------------ Fiche document
+  function initDocument() {
+    const head = $("#doc-head");
+    if (!head) return;
+    if ($("[data-poll-document]")) {
+      pollDocument(head.dataset.docId).then(() => location.reload()).catch(() => {});
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     initGlobal();
     initUpload();
+    initDocument();
     
   });
 })();

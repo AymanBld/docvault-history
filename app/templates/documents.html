@@ -14,7 +14,7 @@
     <tbody>
       {% for doc in items %}
       {% set label, color, icon = STATUS_LABELS[doc.status] %}
-      <tr><td><a class="ref" href="/api/v1/documents/{{ doc.id }}/file">{{ doc.reference }}</a></td>
+      <tr><td><a class="ref" href="/ui/documents/{{ doc.id }}">{{ doc.reference }}</a></td>
         <td>{{ doc.filename }}</td><td><span class="badge badge-{{ color }}"><svg><use href="#i-{{ icon }}"/></svg>{{ t(label) }}</span></td>
         <td>{{ doc.created_at | datetime_fr }}</td></tr>
       {% endfor %}
