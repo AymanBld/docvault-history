@@ -25,3 +25,22 @@ def test_other_tenant_document_page_redirects(client, make_tenant, ui_login):
         ui_login(browser, b)
         r = browser.get(f"/ui/documents/{doc['id']}", follow_redirects=False)
         assert r.status_code == 303
+
+
+def test_archived_document_offers_metadata_edit_and_displays_history(client, tenant, ui_login, invoice_pdf):
+    doc = tenant.upload("f.pdf", invoice_pdf).json()["data"]["acceptes"][0]
+    path = f"/api/v1/documents/{doc['id']}"
+    assert client.post(f"{path}/archive", headers=tenant.headers).status_code == 200
+    with TestClient(app) as browser:
+        ui_login(browser, tenant)
+        page = browser.get(f"/ui/documents/{doc['id']}").text
+        assert "Fichier en lecture seule" in page and "Corriger les métadonnées" in page
+        assert 'data-action="reprocess"' not in page
+        correction = browser.patch(path, json={"metadonnees": {"numero": "FAC-REVUE"}},
+                                   headers={"X-Requested-With": "DocVault"})
+        assert correction.status_code == 200, correction.text
+        assert correction.json()["data"]["historique_metadonnees"][0]["acteur"] != "utilisateur"
+        page = browser.get(f"/ui/documents/{doc['id']}").text
+        assert "Historique des corrections" in page
+        assert '<small>Avant</small><span dir="auto">FAC-2026-0145</span>' in page
+        assert '<small>Après</small><span dir="auto">FAC-REVUE</span>' in page

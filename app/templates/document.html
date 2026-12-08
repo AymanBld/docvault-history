@@ -1,34 +1,325 @@
 {% extends "base.html" %}
+{% from "partials/macros.html" import category_chip, status_badge, confidence with context %}
 {% block title %}{{ doc.reference }}{% endblock %}
 {% block content %}
-{% set label, color, icon = STATUS_LABELS[doc.status] %}
-<div class="breadcrumb"><a href="/ui/documents">{{ t("Documents") }}</a><span class="ref">{{ doc.reference }}</span></div>
-<div class="doc-head" id="doc-head" data-doc-id="{{ doc.id }}" data-doc-status="{{ doc.status }}">
-  <div><h1>{{ doc.reference }}</h1><p>{{ doc.filename }} <span class="badge badge-{{ color }}">{{ t(label) }}</span></p></div>
-  <a class="btn btn-secondary" href="/api/v1/documents/{{ doc.id }}/file">{{ t("Télécharger") }}</a>
-</div>
-{% if doc.status == 'en_traitement' %}
-<p class="alert alert-info" data-poll-document>{{ t("Le traitement est en cours.") }}</p>
-{% endif %}
-<div class="doc-layout">
-  <section class="card viewer" id="viewer">
-    <div class="card-head"><h2>{{ t("Document") }}</h2></div>
-    {% if doc.mime_type == "application/pdf" %}
-    <iframe class="viewer-embedded" title="{{ doc.filename }}" src="/api/v1/documents/{{ doc.id }}/file?inline=true"></iframe>
-    {% else %}
-    <a href="/api/v1/documents/{{ doc.id }}/file">{{ t("Télécharger") }}</a>
+{% set locked = doc.status == 'archive' %}
+{% set processing = doc.status == 'en_traitement' %}
+{% set f = doc.fields or {} %}
+<div class="breadcrumb"><a href="/ui/documents">{{ t("Documents") }}</a><svg class="flip-rtl"><use href="#i-chevron-right"/></svg><span class="ref">{{ doc.reference }}</span></div>
+<div class="doc-head" id="doc-head" data-doc-id="{{ doc.id }}" data-doc-status="{{ doc.status }}" data-reference="{{ doc.reference }}">
+  <div>
+    <h1 class="doc-title">{% if doc.doc_number %}{{ t(CATEGORIES.get(doc.category or 'autre').label) }} {{ doc.doc_number }}{% else %}{{ f.get('titre') or doc.filename }}{% endif %}</h1>
+    <div class="doc-meta">
+      {{ status_badge(doc.status) }}
+      {% if doc.category %}{{ category_chip(doc.category, doc.subcategory) }}{% endif %}
+      {% if doc.direction %}<span class="badge badge-neutral">{{ t("Achat") if doc.direction == 'achat' else t("Vente") }}</span>{% endif %}
+      {% if doc.workflow_status %}<span class="badge badge-violet">{{ t(WORKFLOW_LABELS[doc.workflow_status]) }}</span>{% endif %}
+      {% if doc.version and doc.version > 1 %}<span class="badge badge-neutral"><svg><use href="#i-layers"/></svg>v{{ doc.version }}</span>{% endif %}
+      {% if doc.source != 'upload' %}<span class="badge badge-info">{{ t(SOURCE_LABELS.get(doc.source, doc.source)) }}</span>{% endif %}
+      {% if locked %}<span class="badge badge-neutral"><svg><use href="#i-lock"/></svg>{{ t("Fichier en lecture seule") }}</span>{% endif %}
+      {% if doc.legal_hold %}<span class="badge badge-danger"><svg><use href="#i-lock"/></svg>{{ t("Gel juridique") }}</span>{% endif %}
+      {% for tg in doc.tags or [] %}<span class="tag"><svg><use href="#i-tag"/></svg>{{ tg }}</span>{% endfor %}
+    </div>
+  </div>
+  <div class="actions">
+    {% if doc.status == 'a_valider' %}
+      <button class="btn btn-success" data-action="archive"><svg><use href="#i-check"/></svg>{{ t("Valider et archiver") }}</button>
     {% endif %}
-  </section>
-  <section class="card details">
-    <div class="card-head"><h2>{{ t("Métadonnées") }}</h2></div>
+    <a class="btn btn-secondary" href="/api/v1/documents/{{ doc.id }}/file"><svg><use href="#i-download"/></svg>{{ t("Télécharger") }}</a>
+    {% if locked %}<button class="btn btn-secondary" data-open-dialog="share-dialog"><svg><use href="#i-share"/></svg>{{ t("Partager") }}</button>{% endif %}
+    <details class="menu">
+      <summary class="btn btn-secondary">{{ t("Plus") }} ▾</summary>
+      <div class="menu-panel">
+        {% if doc.ocr_pdf_path or doc.ocr_method in ['ocr', 'mixte'] %}
+          <a href="/api/v1/documents/{{ doc.id }}/file?version=ocr"><svg><use href="#i-search"/></svg>{{ t("PDF cherchable") }}{% if (doc.classification_details or {}).get('pdf_cherchable') == 'pdfa' %} (PDF/A){% endif %}</a>{% endif %}
+        <button data-action="integrity"><svg><use href="#i-shield"/></svg>{{ t("Vérifier l'intégrité") }}</button>
+        {% if not doc.superseded_by %}<button data-open-dialog="version-dialog"><svg><use href="#i-layers"/></svg>{{ t("Déposer une nouvelle version") }}</button>{% endif %}
+        {% if doc.status in ['a_valider', 'erreur'] and doc.source != 'bus' %}<button data-action="reprocess"><svg><use href="#i-refresh"/></svg>{{ t("Relancer l'OCR") }}</button>{% endif %}
+        {% if (doc.classification_details or {}).get('scission') and not locked %}<button data-action="split"><svg><use href="#i-split"/></svg>{{ t("Découper le PDF") }}</button>{% endif %}
+        <div class="sep"></div>
+        {% if locked and ctx.can('legal_hold') %}<button data-action="legal-hold" data-value="{{ 'false' if doc.legal_hold else 'true' }}"><svg><use href="#i-lock"/></svg>{{ t("Lever le gel juridique") if doc.legal_hold else t("Placer sous gel juridique") }}</button>{% endif %}
+        {% if locked and ctx.can('destroy') and doc.retention_until and doc.retention_until <= today() and not doc.legal_hold %}<button data-action="destroy"><svg><use href="#i-trash"/></svg>{{ t("Détruire (conservation échue)") }}</button>{% endif %}
+        {% if not locked and ctx.can('delete') %}<button data-action="delete"><svg><use href="#i-trash"/></svg>{{ t("Supprimer") }}</button>{% endif %}
+      </div>
+    </details>
+  </div>
+</div>
+
+{% if doc.status == 'en_traitement' %}
+<div class="alert alert-info" data-poll-document="{{ doc.id }}"><span class="spinner"></span><div class="alert-body">{{ t("Lecture et classement en cours… la page se mettra à jour automatiquement.") }}</div></div>
+{% elif doc.status == 'erreur' %}
+<div class="alert alert-danger"><svg><use href="#i-alert"/></svg><div class="alert-body"><strong>{{ t("Le traitement a échoué.") }}</strong> {{ doc.error }}</div>
+  <div class="alert-actions"><button class="btn btn-secondary btn-sm" data-action="reprocess">{{ t("Relancer l'OCR") }}</button></div></div>
+{% elif doc.status == 'a_valider' %}
+  {% if doc.error %}
+  <div class="alert alert-warning"><svg><use href="#i-cloud"/></svg><div class="alert-body"><strong>{{ doc.error }}</strong><br>{{ t("Le document est conservé en sécurité ; validez-le dès que le stockage est de nouveau disponible.") }}</div></div>
+  {% elif duplicate %}
+  <div class="alert alert-warning"><svg><use href="#i-copy"/></svg><div class="alert-body"><strong>{{ t("Doublon probable.") }}</strong>
+    {{ t("Ce document ressemble à") }} <a href="/ui/documents/{{ duplicate.id }}">{{ duplicate.reference }}</a> ({{ duplicate.doc_number or duplicate.filename }}). {{ t("Vérifiez avant d'archiver, ou supprimez-le.") }}</div></div>
+  {% elif (doc.classification_details or {}).get('scission') %}
+  <div class="alert alert-info"><svg><use href="#i-split"/></svg><div class="alert-body"><strong>{{ t("Ce PDF semble contenir plusieurs documents.") }}</strong>
+    {% for s in doc.classification_details.scission %}{{ t("pages") }} {{ s.debut }}–{{ s.fin }} : {{ t(CATEGORIES[s.categorie].label) }}{{ ', ' if not loop.last }}{% endfor %}</div>
+    <div class="alert-actions"><button class="btn btn-primary btn-sm" data-action="split">{{ t("Découper") }}</button></div></div>
+  {% else %}
+  <div class="alert alert-warning"><svg><use href="#i-edit"/></svg><div class="alert-body"><strong>{{ t("Validation requise.") }}</strong> {{ t("Vérifiez la catégorie et les métadonnées proposées, corrigez-les si besoin, puis cliquez sur « Valider et archiver ».") }}</div></div>
+  {% endif %}
+{% endif %}
+{% if doc.superseded_by %}
+<div class="alert alert-info"><svg><use href="#i-layers"/></svg><div class="alert-body">{{ t("Une version plus récente de ce document existe.") }} <a href="/ui/documents/{{ doc.superseded_by }}">{{ t("Voir la dernière version") }}</a></div></div>
+{% endif %}
+{% for w in (doc.classification_details or {}).get('avertissements', []) %}
+<div class="alert alert-warning"><svg><use href="#i-alert"/></svg><div class="alert-body">{{ w }}</div></div>
+{% endfor %}
+
+<div class="doc-layout">
+  <section class="card viewer" id="viewer" data-doc-id="{{ doc.id }}" data-pages="{{ doc.page_count or 1 }}">
+    <div class="viewer-toolbar">
+      <button class="icon-btn" data-viewer="prev" aria-label="{{ t('Page précédente') }}"><svg class="flip-rtl"><use href="#i-chevron-left"/></svg></button>
+      <span class="pageinfo" id="viewer-pageinfo">1 / {{ doc.page_count or 1 }}</span>
+      <button class="icon-btn" data-viewer="next" aria-label="{{ t('Page suivante') }}"><svg class="flip-rtl"><use href="#i-chevron-right"/></svg></button>
+      <span class="topbar-actions">
+        <button class="icon-btn" data-viewer="zoom-out" aria-label="{{ t('Dézoomer') }}"><svg><use href="#i-zoom-out"/></svg></button>
+        <button class="icon-btn" data-viewer="zoom-in" aria-label="{{ t('Zoomer') }}"><svg><use href="#i-zoom-in"/></svg></button>
+        <a class="icon-btn" href="/api/v1/documents/{{ doc.id }}/file?inline=true" target="_blank" rel="noopener" aria-label="{{ t('Ouvrir dans un onglet') }}"><svg><use href="#i-external"/></svg></a>
+      </span>
+    </div>
+    <div class="viewer-stage" id="viewer-stage">
+      <div class="viewer-page" id="viewer-page"><img id="viewer-img" alt="{{ t('Aperçu du document') }}"></div>
+    </div>
     <dl class="facts">
       <div><dt>{{ t("Fichier") }}</dt><dd>{{ doc.filename }}</dd></div>
-      <div><dt>{{ t("Date") }}</dt><dd>{{ doc.created_at | datetime_fr }}</dd></div>
-      <div><dt>SHA-256</dt><dd class="hash">{{ doc.sha256 }}</dd></div>
-      {% for key, value in (doc.fields or {}).items() if key != 'lignes' %}
-      <div><dt>{{ key }}</dt><dd dir="auto">{{ value }}</dd></div>
-      {% endfor %}
+      <div><dt>{{ t("Taille") }}</dt><dd>{{ doc.size_bytes | filesize }} · {{ doc.page_count }} {{ t("page(s)") }}</dd></div>
+      <div><dt>{{ t("Lecture") }}</dt><dd>{{ {'natif': t('Texte natif du PDF'), 'ocr': t('OCR Tesseract'), 'mixte': t('Natif + OCR')}.get(doc.ocr_method, '-') }}{% if doc.ocr_confidence %} · {{ doc.ocr_confidence }} %{% endif %}{% if doc.ocr_langs %} · {{ doc.ocr_langs }}{% endif %}</dd></div>
+      <div><dt>SHA-256</dt><dd class="hash" title="{{ doc.sha256 }}">{{ doc.sha256[:32] }}…</dd></div>
+      <div><dt>{{ t("Déposé le") }}</dt><dd>{{ doc.created_at | datetime_fr }}</dd></div>
+      {% if doc.archived_at %}<div><dt>{{ t("Archivé le") }}</dt><dd>{{ doc.archived_at | datetime_fr }} · {{ t("validé par") }} {{ doc.validated_by }}</dd></div>{% endif %}
+      {% if doc.retention_until %}<div><dt>{{ t("Conserver jusqu'au") }}</dt><dd>{{ doc.retention_until | date_fr }}</dd></div>{% endif %}
+      {% if doc.storage_path %}<div><dt>{{ t("Emplacement") }}</dt><dd class="hash">
+        {% if location and location.startswith('http') %}<a href="{{ location }}" target="_blank" rel="noopener"><svg><use href="#i-cloud"/></svg>{{ doc.storage_path }}</a>{% else %}{{ doc.storage_path }}{% endif %}</dd></div>{% endif %}
+      {% if related %}<div><dt>{{ t("Document lié") }}</dt><dd><a href="/ui/documents/{{ related.id }}"><svg><use href="#i-link"/></svg>{{ related.reference }} ({{ t('facture du noyau') if related.source == 'bus' else t('facture scannée') }})</a></dd></div>{% endif %}
     </dl>
+    <div id="integrity-result"></div>
+  </section>
+
+  <section class="card details">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="meta">{{ t("Métadonnées") }} <span class="pill">{{ grouped_fields(f) | map(attribute=1) | map('length') | sum }}</span></button>
+      <button class="tab" data-tab="checks">{{ t("Conformité") }}{% if doc.checks and doc.checks.get('applicable') %} <span class="pill {{ 'pill-ok' if doc.checks.score == 1 else 'pill-warn' }}">{{ doc.checks.score | pct }}</span>{% endif %}</button>
+      <button class="tab" data-tab="manage">{{ t("Gestion") }}</button>
+      <button class="tab" data-tab="comments">{{ t("Commentaires") }} {% if comments %}<span class="pill">{{ comments | length }}</span>{% endif %}</button>
+      <button class="tab" data-tab="ocr">{{ t("Texte OCR") }}</button>
+    </div>
+
+    <div class="tab-panel metadata-panel" data-panel="meta">
+      <div class="metadata-overview">
+      <div class="classif">
+        <div><span class="label">{{ t("Classification") }}</span>
+          {% if locked %}{{ category_chip(doc.category, doc.subcategory) }}{% else %}
+          <select id="category-select" {{ 'disabled' if doc.status == 'en_traitement' }}>
+            {% for c in CATEGORIES.values() %}<option value="{{ c.code }}" {{ 'selected' if doc.category == c.code }}>{{ t(c.label) }}</option>{% endfor %}
+          </select>{% endif %}</div>
+        <div><span class="label">{{ t("Confiance") }}</span>{{ confidence(doc.confidence) }}</div>
+        {% if doc.language %}<div><span class="label">{{ t("Langue") }}</span><span class="chip">{{ {'fr': 'Français', 'en': 'English', 'ar': 'العربية', 'mixte': 'FR / AR'}.get(doc.language, doc.language) }}</span></div>{% endif %}
+      </div>
+      {% if locked %}
+        <button class="btn btn-primary btn-sm" type="button" data-action="edit-metadata" aria-controls="meta-form"><svg aria-hidden="true"><use href="#i-edit"/></svg>{{ t("Corriger les métadonnées") }}</button>
+        <p id="metadata-edit-note" class="metadata-edit-note hidden" role="status"><svg aria-hidden="true"><use href="#i-edit"/></svg>{{ t("Les corrections sont ajoutées à l’historique du document.") }}</p>
+      {% endif %}
+      </div>
+      {% set evidence = (doc.classification_details or {}).get('evidence', []) %}
+      {% if evidence %}<p class="evidence">{{ t("Indices :") }}{% for e in evidence %}<code>{{ e }}</code>{% endfor %}</p>{% endif %}
+
+      <form id="meta-form" class="metadata-form" data-locked="{{ 'true' if locked or processing else 'false' }}">
+        {% for group, items in grouped_fields(f) %}
+        {% set group_number = loop.index %}
+        <section class="meta-group"><h3>{{ t(group) }}</h3>
+          <div class="meta-grid">
+          {% for key, value in items %}
+            {% set field_id = 'metadata-' ~ group_number ~ '-' ~ loop.index %}
+            {% set multiline = key in ['objet', 'montant_en_lettres', 'adresse_emetteur', 'adresse_client', 'references_legales'] %}
+            <div class="meta-field{{ ' wide' if multiline or key in ['partie_1', 'partie_2', 'intitule', 'emetteur', 'client', 'mots_cles', 'titre', 'organisme'] }}">
+              <div class="meta-field-head">
+                <label for="{{ field_id }}">{{ t(FIELD_LABELS.get(key, key | replace('_', ' ') | capitalize)) }}</label>
+                <button type="button" class="locate" data-locate="{{ key }}" title="{{ t('Montrer dans le document') }}" aria-label="{{ t('Montrer dans le document') }}"><svg aria-hidden="true"><use href="#i-target"/></svg></button>
+              </div>
+              <div class="meta-value" dir="auto">{% if value is sameas true or value is sameas false %}{{ t("Oui") if value else t("Non") }}{% else %}{{ (value | input_value) or '—' }}{% endif %}</div>
+              {% if value is sameas true or value is sameas false %}
+                <select id="{{ field_id }}" name="{{ key }}"><option value="true" {{ 'selected' if value }}>{{ t("Oui") }}</option><option value="false" {{ 'selected' if not value }}>{{ t("Non") }}</option></select>
+              {% elif multiline %}
+                <textarea id="{{ field_id }}" name="{{ key }}" rows="2" dir="auto">{{ value | input_value }}</textarea>
+              {% else %}
+                <input id="{{ field_id }}" name="{{ key }}" value="{{ value | input_value }}" dir="auto">
+                {% if key == 'montant_ttc' and value %}<small class="meta-value-note">{{ value | en_lettres }}</small>{% endif %}
+              {% endif %}
+            </div>
+          {% endfor %}
+          </div>
+        </section>
+        {% else %}<p class="muted">{{ t("Aucune métadonnée extraite pour l'instant.") }}</p>{% endfor %}
+        {% if not processing %}
+          <section class="meta-group hidden" id="metadata-added"><h3>{{ t("Champs ajoutés") }}</h3><div class="meta-grid"></div></section>
+          <div class="meta-actions" id="meta-actions">
+            <select id="new-field-key" aria-label="{{ t('Ajouter un champ') }}">
+              <option value="">+ {{ t("Ajouter un champ…") }}</option>
+              {% for key, lbl in FIELD_LABELS.items() if key not in f %}<option value="{{ key }}">{{ t(lbl) }}</option>{% endfor %}
+            </select>
+            <div class="metadata-buttons">
+              <span class="count-badge" id="changes-count" role="status" aria-atomic="true"></span>
+              {% if locked %}<button class="btn btn-secondary" type="button" data-action="cancel-metadata">{{ t("Annuler") }}</button>{% endif %}
+              <button class="btn btn-primary" type="submit" id="save-metadata" disabled><svg aria-hidden="true"><use href="#i-check"/></svg>{{ t("Enregistrer les corrections") }}</button>
+            </div>
+          </div>
+        {% endif %}
+      </form>
+
+      {% if f.get('lignes') %}
+      <div class="meta-group"><h3>{{ t("Lignes de la facture") }}</h3>
+        <div class="table-wrap"><table class="table lines-table">
+          {% set priced = f.lignes[0].prix_unitaire is defined %}
+          <thead><tr><th>{{ t("Désignation") }}</th><th class="num">{{ t("Quantité") }}</th>{% if priced %}<th class="num">{{ t("Prix unitaire") }}</th><th class="num">{{ t("Montant") }}</th>{% endif %}</tr></thead>
+          <tbody>{% for l in f.lignes %}<tr><td>{{ l.designation }}</td><td class="num">{{ l.quantite | input_value }}</td>
+            {% if priced %}<td class="num">{{ l.prix_unitaire | dzd }}</td><td class="num">{{ l.montant | dzd }}</td>{% endif %}</tr>{% endfor %}</tbody>
+          {% if f.get('total_lignes_ht') %}<tfoot><tr><td>{{ t("Total") }}</td><td class="num">{{ f.quantite_totale | input_value }}</td><td></td><td class="num">{{ f.total_lignes_ht | dzd }}</td></tr></tfoot>{% endif %}
+        </table></div>
+      </div>
+      {% endif %}
+
+      {% if doc.metadata_history %}
+        <details class="metadata-history">
+          <summary><svg aria-hidden="true"><use href="#i-clock"/></svg><span>{{ t("Historique des corrections") }}</span><span class="pill">{{ doc.metadata_history | length }}</span><svg class="metadata-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg></summary>
+          <ol class="metadata-history-list">
+            {% for change in doc.metadata_history | reverse %}
+              <li>
+                <div class="metadata-history-head"><strong>{{ change.acteur }}</strong><time datetime="{{ change.date }}">{{ change.date[:10] }} {{ change.date[11:19] }} UTC</time></div>
+                <dl class="metadata-history-fields">
+                  {% for key, values in change.champs.items() %}
+                    <div><dt>{{ t(FIELD_LABELS.get(key, key | replace('_', ' ') | capitalize)) }}</dt>
+                      <dd><span><small>{{ t("Avant") }}</small><span dir="auto">{{ (values.avant | input_value) or '—' }}</span></span><span><small>{{ t("Après") }}</small><span dir="auto">{{ (values.apres | input_value) or '—' }}</span></span></dd></div>
+                  {% endfor %}
+                </dl>
+              </li>
+            {% endfor %}
+          </ol>
+        </details>
+      {% endif %}
+    </div>
+
+    <div class="tab-panel hidden" data-panel="checks">
+      {% set checks = doc.checks or {} %}
+      {% if checks.get('applicable') %}
+        <div class="score">
+          <div class="score-ring {{ 'ok' if checks.score == 1 else ('mid' if checks.score >= 0.7 else 'low') }} p-{{ ((checks.score * 20) | round(0) | int) * 5 }}"><span>{{ checks.score | pct }}</span></div>
+          <div><strong>{{ t('Mentions obligatoires complètes') if checks.score == 1 else (checks.missing | length) ~ ' ' ~ t('mention(s) obligatoire(s) non détectée(s)') }}</strong>
+            <p>{% if doc.category == 'facture' %}{{ t("Référence : décret exécutif n° 05-468 du 10 décembre 2005 (conditions d'établissement de la facture).") }}{% else %}{{ t("Référence : éléments essentiels du contrat") }}{% if doc.subcategory and 'travail' in doc.subcategory %} {{ t("et loi n° 90-11 relative aux relations de travail") }}{% endif %}.{% endif %}</p></div>
+        </div>
+        <ul class="checks">
+          {% for c in checks['items'] %}
+          <li class="{{ 'ok' if c.ok else 'ko' }} level-{{ c.level }}">
+            <span class="ck"><svg><use href="#i-{{ 'check' if c.ok else ('alert' if c.level == 'coherence' else 'x') }}"/></svg></span>
+            <div><strong>{{ t(c.label) }}</strong>{% if c.detail %}<small>{{ c.detail }}</small>{% endif %}</div>
+            <span class="lvl">{{ t({'obligatoire': 'Obligatoire', 'recommande': 'Recommandé', 'coherence': 'Cohérence'}[c.level]) }}</span>
+          </li>
+          {% endfor %}
+        </ul>
+        <p class="small muted">{{ t("Les contrôles portent sur le texte reconnu : une mention présente mais mal lue peut apparaître manquante. Corrigez la métadonnée pour relancer les contrôles.") }}</p>
+      {% else %}
+        <div class="empty-state"><span class="icon"><svg><use href="#i-shield"/></svg></span><p>{{ checks.get('note') or t('Pas de contrôle réglementaire spécifique pour cette catégorie.') }}</p></div>
+      {% endif %}
+    </div>
+
+    <div class="tab-panel hidden" data-panel="manage">
+      {% if doc.category == 'facture' %}
+      <div class="meta-group"><h3>{{ t("Circuit d'approbation") }}</h3>
+        {% set order = ['a_approuver', 'approuvee', 'bon_a_payer', 'payee'] %}
+        {% set pos = order.index(doc.workflow_status) if doc.workflow_status in order else -1 %}
+        <div class="wf-steps">
+          {% for st in order %}<span class="{{ 'done' if loop.index0 < pos else ('on' if loop.index0 == pos else '') }}">{{ t(WORKFLOW_LABELS[st]) }}</span>{% if not loop.last %}<svg class="flip-rtl"><use href="#i-chevron-right"/></svg>{% endif %}{% endfor %}
+          {% if doc.workflow_status == 'rejetee' %}<span class="badge badge-danger">{{ t("Rejetée") }}</span>{% endif %}
+        </div>
+        <div class="actions">
+          {% if doc.workflow_status in [none, 'rejetee'] %}<button class="btn btn-secondary btn-sm" data-workflow="soumettre">{{ t("Soumettre à approbation") }}</button>{% endif %}
+          {% if ctx.can('approve') %}
+            {% if doc.workflow_status in [none, 'a_approuver'] %}<button class="btn btn-success btn-sm" data-workflow="approuver">{{ t("Approuver") }}</button>{% endif %}
+            {% if doc.workflow_status == 'approuvee' %}<button class="btn btn-primary btn-sm" data-workflow="bon_a_payer">{{ t("Bon à payer") }}</button>{% endif %}
+            {% if doc.workflow_status in [none, 'a_approuver', 'approuvee'] %}<button class="btn btn-danger btn-sm" data-workflow="rejeter">{{ t("Rejeter") }}</button>{% endif %}
+          {% elif doc.workflow_status == 'a_approuver' %}<span class="muted small">{{ t("En attente de l'administrateur.") }}</span>{% endif %}
+        </div>
+      </div>
+      {% endif %}
+
+      <div class="meta-group"><h3>{{ t("Étiquettes") }}</h3>
+        <form class="actions" id="tags-form">
+          <input type="text" id="tags-input" value="{{ (doc.tags or []) | join(', ') }}" placeholder="{{ t('séparées par des virgules') }}">
+          <button class="btn btn-secondary btn-sm" type="submit">{{ t("Enregistrer") }}</button>
+        </form>
+      </div>
+
+      {% if locked %}
+      <div class="meta-group"><h3>{{ t("Liens de partage") }}</h3>
+        <ul class="list">
+        {% for s in shares %}
+          {% set st = share_status(s) %}
+          <li><div class="row"><span class="meta"><strong>{{ t("Expire le") }} {{ s.expires_at | datetime_fr }}</strong>
+            <small>{{ s.downloads }}{% if s.max_downloads %}/{{ s.max_downloads }}{% endif %} {{ t("téléchargement(s)") }} · {{ s.created_by }}{% if s.password_hash %} · {{ t("protégé par mot de passe") }}{% endif %}</small></span>
+            <span class="actions"><span class="badge {{ 'badge-success' if st == 'actif' else 'badge-neutral' }}">{{ t(st) }}</span>
+            {% if st == 'actif' and ctx.can('revoke_share') %}<button class="btn btn-ghost btn-sm" data-revoke="{{ s.id }}">{{ t("Révoquer") }}</button>{% endif %}</span></div></li>
+        {% else %}<li class="muted">{{ t("Aucun lien de partage.") }}</li>{% endfor %}
+        </ul>
+        <button class="btn btn-secondary btn-sm" data-open-dialog="share-dialog"><svg><use href="#i-share"/></svg>{{ t("Créer un lien") }}</button>
+      </div>
+      <div class="meta-group"><h3>{{ t("Conservation") }}</h3>
+        <p class="small">{{ t("Conservation légale jusqu'au") }} <strong>{{ doc.retention_until | date_fr }}</strong>.
+          {% if doc.legal_hold %}<span class="badge badge-danger"><svg><use href="#i-lock"/></svg>{{ t("Gel juridique actif : destruction impossible") }}</span>{% endif %}</p>
+      </div>
+      {% endif %}
+
+      {% if versions %}
+      <div class="meta-group"><h3>{{ t("Versions") }}</h3>
+        <ul class="list">{% for v in versions %}<li><a href="/ui/documents/{{ v.id }}"><span class="meta"><strong>v{{ v.version }} · {{ v.reference }}</strong><small>{{ v.created_at | datetime_fr }}</small></span>
+          {% if v.id == doc.id %}<span class="badge badge-info">{{ t("affichée") }}</span>{% elif v.superseded_by %}<span class="badge badge-neutral">{{ t("remplacée") }}</span>{% else %}{{ status_badge(v.status) }}{% endif %}</a></li>{% endfor %}</ul>
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="tab-panel hidden" data-panel="comments">
+      <div id="comments">
+        {% for c in comments %}
+        <div class="comment"><span class="avatar">{{ c.author[:2] }}</span><div class="body"><strong>{{ c.author }}</strong> <small>{{ c.created_at | datetime_fr }}</small><p>{{ c.text }}</p></div></div>
+        {% else %}<p class="muted" id="no-comment">{{ t("Aucun commentaire. Utilisez-les pour échanger avec vos collègues sur ce document.") }}</p>{% endfor %}
+      </div>
+      <form id="comment-form" class="section"><label class="field"><span>{{ t("Ajouter un commentaire") }}</span><textarea id="comment-text" rows="3" maxlength="2000" required></textarea></label>
+        <div class="actions section"><button class="btn btn-primary btn-sm" type="submit">{{ t("Publier") }}</button></div></form>
+    </div>
+
+    <div class="tab-panel hidden" data-panel="ocr">
+      <div class="ocr-tools"><span class="input-icon"><svg><use href="#i-search"/></svg><input type="search" id="ocr-filter" placeholder="{{ t('Surligner un mot dans le texte…') }}"></span><button class="btn btn-secondary btn-sm" data-copy="#ocr-text">{{ t("Copier") }}</button></div>
+      <pre id="ocr-text" class="ocr-text" dir="auto">{{ doc.ocr_text or t('Aucun texte reconnu.') }}</pre>
+    </div>
+
   </section>
 </div>
+
+<dialog id="share-dialog" aria-labelledby="share-title">
+  <form id="share-form">
+    <div class="dialog-head"><h2 id="share-title">{{ t("Partager ce document") }}</h2><button type="button" class="icon-btn" data-close-dialog aria-label="{{ t('Fermer') }}"><svg><use href="#i-x"/></svg></button></div>
+    <div class="dialog-body">
+      <p class="small muted">{{ t("Le destinataire (comptable, banque…) pourra télécharger le document sans compte, jusqu'à l'expiration du lien.") }}</p>
+      <label class="field"><span>{{ t("Valable (jours)") }}</span><input type="number" name="jours" value="7" min="1" max="{{ config.duree_max_partage_jours }}"></label>
+      <label class="field"><span>{{ t("Mot de passe (facultatif)") }}</span><input type="text" name="mot_de_passe" autocomplete="off"></label>
+      <label class="field"><span>{{ t("Nombre maximal de téléchargements (facultatif)") }}</span><input type="number" name="max_telechargements" min="1"></label>
+      <div class="hidden" id="share-result"><label class="field"><span>{{ t("Lien à transmettre") }}</span>
+        <span class="actions"><input id="share-url" readonly><button type="button" class="btn btn-secondary btn-sm" data-copy-input="#share-url">{{ t("Copier") }}</button></span></label></div>
+    </div>
+    <div class="dialog-foot"><button type="button" class="btn btn-secondary" data-close-dialog>{{ t("Fermer") }}</button><button class="btn btn-primary" type="submit" id="share-submit">{{ t("Créer le lien") }}</button></div>
+  </form>
+</dialog>
+
+<dialog id="version-dialog" aria-labelledby="version-title">
+  <form id="version-form">
+    <div class="dialog-head"><h2 id="version-title">{{ t("Nouvelle version") }}</h2><button type="button" class="icon-btn" data-close-dialog aria-label="{{ t('Fermer') }}"><svg><use href="#i-x"/></svg></button></div>
+    <div class="dialog-body"><p class="small muted">{{ t("Le document actuel reste archivé et intact ; il sera marqué « remplacé » une fois la nouvelle version archivée.") }}</p>
+      <label class="field"><span>{{ t("Fichier") }}</span><input type="file" name="file" accept="application/pdf,image/*" required></label></div>
+    <div class="dialog-foot"><button type="button" class="btn btn-secondary" data-close-dialog>{{ t("Annuler") }}</button><button class="btn btn-primary" type="submit">{{ t("Déposer") }}</button></div>
+  </form>
+</dialog>
 {% endblock %}
