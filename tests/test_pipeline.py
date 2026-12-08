@@ -111,3 +111,40 @@ def test_archives_original_and_verifies_integrity(staged_documents, tmp_path, mo
     assert pipeline.read_file(document) == content
     assert pipeline.verify_integrity(db, document, "test")["integre"]
     assert not pipeline.staging_path(document).exists()
+
+
+def test_learns_from_validation_and_flags_repeat_invoice(staged_documents, tmp_path, monkeypatch):
+    from app.models import ClassifierStat
+    from app.services.storage import LocalStorage
+
+    db, tenant = staged_documents
+    storage = LocalStorage(tmp_path / "archive")
+    monkeypatch.setattr(pipeline, "get_storage", lambda: storage)
+    first = pipeline.ingest_upload(db, tenant, "facture.pdf", make_text_pdf(INVOICE_TEXT), "application/pdf", "test")
+    pipeline.process_document(db, tenant.id, first.id)
+    pipeline.validate_and_archive(db, first, "test")
+    assert db.get(ClassifierStat, (tenant.id, "facture")).doc_count == 1
+
+    new_pdf = make_text_pdf(INVOICE_TEXT + "\nOriginal signe")
+    another = pipeline.ingest_upload(db, tenant, "rescan.pdf", new_pdf, "application/pdf", "test")
+    pipeline.process_document(db, tenant.id, another.id)
+    assert another.duplicate_of == first.id
+    assert another.status == "a_valider"
+
+
+def test_detects_and_splits_multi_document_pdf(staged_documents):
+    import pymupdf as fitz
+
+    db, tenant = staged_documents
+    with fitz.open() as combined:
+        for text in (INVOICE_TEXT, CONTRACT_TEXT):
+            with fitz.open(stream=make_text_pdf(text), filetype="pdf") as part:
+                combined.insert_pdf(part)
+        content = combined.tobytes()
+    document = pipeline.ingest_upload(db, tenant, "lot.pdf", content, "application/pdf", "test")
+    pipeline.process_document(db, tenant.id, document.id)
+    segments = document.classification_details["scission"]
+    assert [segment["categorie"] for segment in segments] == ["facture", "contrat"]
+    split = pipeline.split_document(db, tenant, document, "test")
+    assert [part.source for part in split] == ["scission", "scission"]
+    assert db.get(type(document), document.id) is None
