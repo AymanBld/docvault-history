@@ -1,4 +1,4 @@
-"""Extraction des champs et des montants."""
+"""Tests unitaires : classification, extraction des mentions algeriennes, montants, controles."""
 from __future__ import annotations
 
 import pytest
@@ -6,6 +6,7 @@ import pytest
 from app.services.amounts import amount_to_words_dzd, int_to_words_fr, parse_amount, words_match_amount
 from app.services.classifier import classify
 from app.services.extractor import extract_fields
+from app.services.validators import run_checks
 from tests.conftest import CONTRACT_TEXT, INVOICE_TEXT
 
 
@@ -33,6 +34,55 @@ def test_contract_subtypes():
     assert classify(bail).subcategory == "bail"
 
 
+def test_invoice_fields_and_compliance():
+    fields = extract_fields(INVOICE_TEXT, "facture")
+    assert fields["nif_client"] == "000216098765432"
+    assert fields["rc_client"] == "16/00-0987654B21"
+    assert fields["client"] == "EURL NOUR INFORMATIQUE"
+    assert fields["emetteur"] == "SARL EL BARAKA DISTRIBUTION"
+    assert fields["forme_juridique"] == "SARL"
+    assert fields["mode_paiement"] == "virement"
+    assert fields["montant_en_lettres"].startswith("deux cent deux mille trois cents")
+    checks = run_checks("facture", None, fields)
+    assert checks["score"] == 1.0 and checks["blocking"] == []
+
+
+def test_inconsistent_totals_are_blocking():
+    text = INVOICE_TEXT.replace("Total TTC : 202 300,00", "Total TTC : 210 000,00")
+    checks = run_checks("facture", None, extract_fields(text, "facture"))
+    assert "total_coherent" in checks["blocking"]
+    assert "lettres_coherentes" in checks["blocking"]
+
+
+def test_invalid_vat_rate_detected():
+    text = INVOICE_TEXT.replace("TVA 19%", "TVA 17%")
+    checks = run_checks("facture", None, extract_fields(text, "facture"))
+    assert "taux_tva_valide" in checks["blocking"]
+
+
+def test_missing_mentions_listed():
+    checks = run_checks("facture", None, extract_fields("FACTURE N F-1\nTotal TTC 1 000,00", "facture"))
+    assert checks["score"] < 0.5
+    assert any("NIS" in m for m in checks["missing"])
+
+
+def test_contract_fields_ignore_law_reference():
+    f = extract_fields(CONTRACT_TEXT, "contrat")
+    assert f["date_document"] == "2026-01-25"
+    assert f["date_debut"] == "2026-02-01" and f["date_fin"] == "2027-01-31"
+    assert f["partie_1"] == "SARL TECHNO SERVICES" and f["partie_2"] == "Monsieur BENALI Karim"
+    assert f["salaire"] == 65000.0
+    assert f.get("numero") != "90-11"
+    checks = run_checks("contrat", "contrat_travail_cdd", f)
+    assert checks["score"] == 1.0
+
+
+def test_cdd_without_term_is_flagged():
+    text = "CONTRAT DE TRAVAIL A DUREE DETERMINEE\nEntre les soussignes : SARL A, d'une part\net M. B, d'autre part\nObjet : poste\nFait a Oran le 01/01/2026\nLu et approuve"
+    checks = run_checks("contrat", "contrat_travail_cdd", extract_fields(text, "contrat"))
+    assert "Terme ou duree du CDD precise" in checks["missing"]
+
+
 @pytest.mark.parametrize("raw,value", [
     ("1 234 567,89", 1234567.89), ("1.234.567,89", 1234567.89), ("1,234,567.89", 1234567.89),
     ("45000", 45000.0), ("45 000", 45000.0), ("1.500", 1500.0), ("12,5", 12.5), ("", None),
@@ -56,12 +106,3 @@ def test_amount_words_matching():
     assert words_match_amount("deux-cent-deux-mille-trois-cent DA", 202300)
     assert not words_match_amount("deux cent mille dinars", 202300)
     assert words_match_amount("quarante-cinq mille soixante et onze dinars algeriens et vingt-cinq centimes", 45071.25)
-
-
-def test_contract_fields_ignore_law_reference():
-    f = extract_fields(CONTRACT_TEXT, "contrat")
-    assert f["date_document"] == "2026-01-25"
-    assert f["date_debut"] == "2026-02-01" and f["date_fin"] == "2027-01-31"
-    assert f["partie_1"] == "SARL TECHNO SERVICES" and f["partie_2"] == "Monsieur BENALI Karim"
-    assert f["salaire"] == 65000.0
-    assert f.get("numero") != "90-11"

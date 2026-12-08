@@ -449,6 +449,7 @@ def extract_fields(raw_text: str, category: str, language: str | None = None) ->
     mots-cles, wilaya, periode, devise...).
     """
     from .enrich import EXTRAS, derived_metadata
+    from .line_items import extract_line_items, summarize
 
     # Les references de textes de loi ("loi n 90-11 du 21 avril 1990") ne sont ni des dates ni des numeros du document.
     text = LAW_REFERENCE.sub(" ", strip_accents(raw_text or ""))
@@ -462,6 +463,8 @@ def extract_fields(raw_text: str, category: str, language: str | None = None) ->
     if extras:
         for key, value in extras(text).items():
             fields.setdefault(key, value)
+    if category in {"facture", "devis_proforma", "bon_commande", "bon_livraison"}:
+        fields.update(summarize(extract_line_items(text, allow_quantity_only=category.startswith("bon_"))))
     if "numero" not in fields:
         number = _first(r"(?:bon\s+de\s+(?:commande|livraison|reception)|devis|pro\s*-?\s*forma|avoir)\s*"
                         r"(?:n\s*[°o]?\.?|no\.?|num(?:ero)?\.?)\s*:?\s*([A-Z0-9][A-Z0-9/_.\-]*\d[A-Z0-9/_.\-]*)", text)

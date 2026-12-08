@@ -156,6 +156,12 @@ def refresh_index(doc: Document) -> None:
     ])))
 
 
+def apply_checks(doc: Document) -> None:
+    from .validators import run_checks
+
+    doc.checks = run_checks(doc.category, doc.subcategory, doc.fields or {})
+
+
 def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
     if content[:4] == b"%PDF":
         return "application/pdf"
@@ -278,6 +284,7 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     doc.fields = fields
     if doc.category == "facture":
         doc.direction = invoice_direction(doc.fields, config)
+    apply_checks(doc)
     refresh_index(doc)
     doc.error = None
 
