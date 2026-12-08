@@ -119,6 +119,7 @@ class Document(Base):
     ocr_langs: Mapped[str | None] = mapped_column(String(32), nullable=True)
     ocr_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     fields: Mapped[dict] = mapped_column(JSON, default=dict)       # metadonnees extraites / corrigees
+    metadata_history: Mapped[list[dict]] = mapped_column(JSON, default=list, server_default="[]")
     checks: Mapped[dict] = mapped_column(JSON, default=dict)       # controles de conformite
     search_text: Mapped[str | None] = mapped_column(Text, nullable=True)  # texte normalise pour la recherche
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
