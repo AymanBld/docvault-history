@@ -19,6 +19,7 @@ Regles d'integrite :
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import mimetypes
@@ -38,11 +39,14 @@ from ..models import (
     BusObject, ClassifierStat, Comment, Counter, DocSource, DocStatus, Document, ShareLink, Tenant,
     Workflow, utcnow,
 )
+from . import learning
 from .antivirus import scan_bytes
 from .classifier import CATEGORIES, category_label, classify
 from .extractor import extract_fields
 from .isolation import extract_text_safely
 from .ocr import OCRError, SUPPORTED_IMAGE_TYPES, detect_language, to_pdf_bytes
+from .preprocess import hamming, perceptual_hash
+from .splitter import detect_segments, split_pdf
 from .storage import StorageError, get_storage, tenant_prefix
 from .tenant_config import validate_config
 from .text_utils import normalize, safe_filename
@@ -279,6 +283,49 @@ def process_document_job(tenant_id: str, document_id: str) -> None:
             pass  # document supprime entre-temps
 
 
+def _classify_with_learning(db: Session, tenant_id: str, text: str, filename: str):
+    classification = classify(text, filename)
+    learned = learning.predict(db, tenant_id, text)
+    if learned is None:
+        return classification
+    category, probability = learned
+    if category == classification.category:
+        classification.confidence = round(min(0.99, max(classification.confidence, probability)), 2)
+        classification.evidence = classification.evidence + ["confirme par vos validations precedentes"]
+    elif probability >= 0.8 and classification.confidence < 0.75:
+        classification.category = category
+        classification.subcategory = None
+        classification.confidence = round(probability * 0.9, 2)
+        classification.evidence = ["appris de vos corrections precedentes"]
+    return classification
+
+
+def _probable_duplicate(db: Session, doc: Document) -> Document | None:
+    base = select(Document).where(Document.tenant_id == doc.tenant_id, Document.id != doc.id,
+                                  Document.superseded_by.is_(None))
+    if doc.doc_number and doc.category in {"facture", "devis_proforma", "bon_commande", "bon_livraison"}:
+        issuer = [Document.nif == doc.nif] if doc.nif else [Document.counterparty == doc.counterparty]
+        if doc.nif or doc.counterparty:
+            twin = db.execute(base.where(Document.doc_number == doc.doc_number, Document.category == doc.category,
+                                         Document.source != DocSource.BUS.value,
+                                         Document.id != (doc.parent_id or ""), *issuer)).scalars().first()
+            if twin:
+                return twin
+    if doc.phash:
+        # Scans quasi identiques, de meme categorie. Mesure : un meme document rescanne est a ~25 bits,
+        # deux documents differents a >= 100 bits (sur 256) ; seuil fixe a 40.
+        candidates = db.execute(base.where(Document.phash.is_not(None), Document.category == doc.category)
+                                .order_by(Document.created_at.desc()).limit(3000)).scalars()
+        for candidate in candidates:
+            # Deux documents numerotes differemment ne sont jamais des doublons, meme si leur mise en
+            # page est identique (toutes les factures d'un meme fournisseur partagent un modele).
+            if doc.doc_number and candidate.doc_number and doc.doc_number != candidate.doc_number:
+                continue
+            if candidate.id != doc.parent_id and hamming(candidate.phash, doc.phash) <= 40:
+                return candidate
+    return None
+
+
 def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     doc = get_document(db, tenant_id, document_id)
     tenant = db.get(Tenant, tenant_id)
@@ -301,12 +348,18 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     doc.ocr_langs = result.langs
     doc.page_count = result.page_count
     doc.language = detect_language(result.text)
-    classification = classify(result.text, doc.filename)
+    if result.first_page_png:
+        from PIL import Image
+
+        doc.phash = perceptual_hash(Image.open(io.BytesIO(result.first_page_png)))
+
+    classification = _classify_with_learning(db, tenant_id, result.text, doc.filename)
     doc.category = classification.category
     doc.subcategory = classification.subcategory
     doc.confidence = classification.confidence
+    segments = detect_segments([p.text for p in result.pages]) if len(result.pages) > 1 else []
     doc.classification_details = {
-        **classification.as_dict(), "avertissements": result.warnings,
+        **classification.as_dict(), "avertissements": result.warnings, "scission": segments,
         "pages": [{"page": p.number, "methode": p.method, "confiance": p.confidence, "strategie": p.strategy,
                    "redressement": p.skew} for p in result.pages],
         "pdf_cherchable": result.searchable_format,
@@ -322,6 +375,9 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     if result.searchable_pdf:
         staging_path(doc).with_suffix(".ocr.pdf").write_bytes(result.searchable_pdf)
 
+    twin = _probable_duplicate(db, doc)
+    doc.duplicate_of = twin.id if twin else None
+
     if doc.category == "facture" and doc.direction == "achat" and config["workflow_approbation"]:
         doc.workflow_status = Workflow.A_APPROUVER.value
 
@@ -329,7 +385,7 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     auto = (
         config["archivage_automatique"] and doc.category != "autre"
         and (doc.confidence or 0) >= config["seuil_confiance"]
-        and not blocking and bool(result.text)
+        and not blocking and bool(result.text) and not segments and not doc.duplicate_of
     )
     doc.status = DocStatus.A_VALIDER.value
     db.commit()
@@ -403,6 +459,8 @@ def archive_document(db: Session, doc: Document, actor: str, validated_by: str, 
     doc.status = DocStatus.ARCHIVE.value
     doc.error = None
 
+    if validated_by == "utilisateur" and doc.ocr_text:
+        learning.learn(db, doc.tenant_id, doc.category, doc.ocr_text)
     if doc.parent_id:
         previous = db.execute(select(Document).where(
             Document.tenant_id == doc.tenant_id, Document.superseded_by.is_(None), Document.id != doc.id,
@@ -572,6 +630,28 @@ def create_version(db: Session, tenant: Tenant, doc: Document, filename: str, co
     new = ingest_upload(db, tenant, filename, content, declared_type, actor, source=DocSource.VERSION.value,
                         tags=doc.tags, parent=doc)
     return new
+
+
+def split_document(db: Session, tenant: Tenant, doc: Document, actor: str) -> list[Document]:
+    """Decoupe un PDF multi-documents selon les segments detectes ; l'original (non archive) est retire."""
+    if doc.is_archived:
+        raise AgentError("Un document archive ne peut pas etre decoupe", 409)
+    segments = (doc.classification_details or {}).get("scission") or []
+    if len(segments) < 2:
+        raise AgentError("Aucun decoupage propose pour ce document", 409)
+    pdf_bytes = to_pdf_bytes(read_file(doc), doc.mime_type)
+    stem = doc.filename.rsplit(".", 1)[0]
+    parts = []
+    for index, (segment, data) in enumerate(zip(segments, split_pdf(pdf_bytes, segments)), start=1):
+        name = f"{stem}_partie{index}_{segment['categorie']}.pdf"
+        try:
+            parts.append(ingest_upload(db, tenant, name, data, "application/pdf", actor,
+                                       source=DocSource.SCISSION.value, tags=doc.tags))
+        except AgentError as exc:
+            if exc.status_code != 409:
+                raise
+    delete_document(db, doc, actor)
+    return parts
 
 
 # ---------------------------------------------------------------------------

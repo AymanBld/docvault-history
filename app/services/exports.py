@@ -8,7 +8,7 @@ import csv
 import io
 
 from ..models import Document
-from .search import category_label
+from .classifier import category_label
 
 
 def _fr_number(value) -> str:
