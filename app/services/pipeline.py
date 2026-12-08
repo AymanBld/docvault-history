@@ -1,0 +1,152 @@
+"""Depot et traitement des documents dans la zone de travail du tenant."""
+
+from __future__ import annotations
+
+import hashlib
+import mimetypes
+import threading
+from pathlib import Path
+
+import pymupdf as fitz
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..config import get_settings
+from ..database import SessionLocal
+from ..envelope import AgentError
+
+from ..models import Counter, DocSource, DocStatus, Document, Tenant, utcnow
+
+from .antivirus import scan_bytes
+from .text_utils import safe_filename
+
+
+ALLOWED_TYPES = {"application/pdf"}
+_reference_lock = threading.Lock()
+
+
+def sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def next_reference(db: Session, tenant_id: str) -> str:
+    """Reference DCV-AAAA-NNNNNN. Appeler sous `_reference_lock` (unicite garantie aussi par la base).
+
+    Les documents deja archives conservent leur reference d'origine (elle figure dans le nom des fichiers
+    archives et sur les pieces transmises) : seules les nouvelles references utilisent le prefixe DCV."""
+    year = utcnow().year
+    counter = db.execute(
+        select(Counter).where(Counter.tenant_id == tenant_id, Counter.year == year).with_for_update()
+    ).scalar_one_or_none()
+    if counter is None:
+        counter = Counter(tenant_id=tenant_id, year=year, value=0)
+        db.add(counter)
+    counter.value += 1
+    db.flush()
+    return f"DCV-{year}-{counter.value:06d}"
+
+
+def get_document(db: Session, tenant_id: str, document_id: str) -> Document:
+    """Acces a un document TOUJOURS filtre par tenant : 404 si le document appartient a un autre tenant."""
+    doc = db.execute(
+        select(Document).where(Document.id == document_id, Document.tenant_id == tenant_id)
+    ).scalar_one_or_none()
+    if doc is None:
+        raise AgentError("Document introuvable", 404)
+    return doc
+
+
+def staging_path(doc: Document) -> Path:
+    folder = get_settings().staging_dir / doc.tenant_id
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{doc.id}.bin"
+
+
+def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
+    if content[:4] == b"%PDF":
+        return "application/pdf"
+    guessed = mimetypes.guess_type(filename)[0]
+    if guessed in ALLOWED_TYPES or declared in ALLOWED_TYPES:
+        return "application/octet-stream"  # extension trompeuse : le contenu ne correspond pas
+    return declared or guessed or "application/octet-stream"
+
+
+def ingest_upload(db: Session, tenant: Tenant, filename: str, content: bytes, declared_type: str | None,
+                  actor: str, source: str = DocSource.UPLOAD.value, tags: list[str] | None = None,
+                  parent: Document | None = None) -> Document:
+    settings = get_settings()
+    if not content:
+        raise AgentError(f"'{filename}' est vide", 400)
+    if len(content) > settings.max_upload_bytes:
+        raise AgentError(f"'{filename}' depasse la taille maximale ({settings.max_upload_mb} Mo)", 413)
+    mime = detect_mime(filename, content, declared_type)
+    if mime not in ALLOWED_TYPES:
+        raise AgentError(f"'{filename}' : format non pris en charge (PDF)", 415)
+
+    scan = scan_bytes(content)
+    if scan.status == "infecte":
+        raise AgentError(f"'{filename}' a ete bloque par l'antivirus ({scan.detail})", 422)
+    if scan.status == "indisponible" and settings.clamav_required:
+        raise AgentError("Antivirus indisponible : depot temporairement refuse", 503)
+
+    digest = sha256(content)
+    duplicate = db.execute(
+        select(Document).where(Document.tenant_id == tenant.id, Document.sha256 == digest)
+    ).scalar_one_or_none()
+    if duplicate:
+        raise AgentError(
+            f"'{filename}' est deja archive sous la reference {duplicate.reference}", 409,
+            {"document_id": duplicate.id, "reference": duplicate.reference},
+        )
+
+    with _reference_lock:
+        doc = Document(
+            tenant_id=tenant.id, reference=next_reference(db, tenant.id), filename=safe_filename(filename),
+            mime_type=mime, size_bytes=len(content), sha256=digest, source=source,
+            status=DocStatus.EN_TRAITEMENT.value, tags=sorted({t.strip()[:30] for t in (tags or []) if t.strip()}),
+            processing_started_at=utcnow(),
+        )
+        if parent is not None:
+            doc.parent_id = parent.parent_id or parent.id
+            doc.version = (parent.version or 1) + 1
+        db.add(doc)
+        db.flush()
+        staging_path(doc).write_bytes(content)
+        details = {"fichier": doc.filename, "taille": len(content), "sha256": digest, "origine": source}
+        if scan.status != "desactive":
+            details["antivirus"] = scan.status
+        db.commit()
+    return doc
+
+
+def read_file(doc: Document, version: str = "original", verify: bool = True) -> bytes:
+    staging = staging_path(doc)
+    if not staging.exists():
+        raise AgentError("Fichier indisponible", 404)
+    content = staging.read_bytes()
+    if verify and sha256(content) != doc.sha256:
+        raise AgentError("Integrite compromise : empreinte SHA-256 differente de celle enregistree", 500)
+    return content
+
+
+def process_document_job(tenant_id: str, document_id: str) -> None:
+    """Point d'entree de la file de traitement : ouvre sa propre session."""
+    with SessionLocal() as db:
+        try:
+            process_document(db, tenant_id, document_id)
+        except AgentError:
+            pass  # document supprime entre-temps
+
+
+def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
+    doc = get_document(db, tenant_id, document_id)
+    try:
+        with fitz.open(stream=read_file(doc), filetype="pdf") as pdf:
+            doc.page_count = len(pdf)
+        doc.status = DocStatus.A_VALIDER.value
+        doc.error = None
+    except (AgentError, ValueError, RuntimeError) as exc:
+        doc.status = DocStatus.ERREUR.value
+        doc.error = getattr(exc, "message", None) or str(exc)
+    db.commit()
+    return doc

@@ -1,0 +1,58 @@
+"""Traitement des documents et conservation des octets d'origine."""
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import Base
+from app.envelope import AgentError
+from app.models import Tenant
+from app.services import jobs, pipeline
+from tests.conftest import CONTRACT_TEXT, INVOICE_TEXT, make_scanned_pdf, make_text_pdf
+
+
+@pytest.fixture
+def staged_documents(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'staging.db'}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    settings = replace(pipeline.get_settings(), staging_dir=tmp_path / "files", process_inline=True)
+    for module in (pipeline, jobs):
+        monkeypatch.setattr(module, "SessionLocal", sessions)
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    with sessions() as db:
+        tenant = Tenant(id="test-company", config={})
+        db.add(tenant)
+        db.commit()
+        yield db, tenant
+    engine.dispose()
+
+
+def test_queue_recovers_staged_original(staged_documents):
+    db, tenant = staged_documents
+    content = make_text_pdf(INVOICE_TEXT)
+    document = pipeline.ingest_upload(db, tenant, "../facture.pdf", content, "application/pdf", "test")
+    assert document.filename == "facture.pdf"
+    assert document.status == "en_traitement"
+    assert pipeline.read_file(document) == content
+    assert jobs.recover() == 1
+    db.refresh(document)
+    assert document.status == "a_valider"
+    assert document.page_count == 1
+
+
+def test_reject_invalid_and_duplicate_uploads(staged_documents):
+    db, tenant = staged_documents
+    for content, status in ((b"", 400), (b"not a PDF", 415)):
+        with pytest.raises(AgentError) as invalid:
+            pipeline.ingest_upload(db, tenant, "facture.pdf", content, "application/pdf", "test")
+        assert invalid.value.status_code == status
+    content = make_text_pdf(INVOICE_TEXT)
+    first = pipeline.ingest_upload(db, tenant, "facture.pdf", content, "application/pdf", "test")
+    with pytest.raises(AgentError) as duplicate:
+        pipeline.ingest_upload(db, tenant, "copie.pdf", content, "application/pdf", "test")
+    assert duplicate.value.status_code == 409
+    assert duplicate.value.data["document_id"] == first.id
