@@ -153,6 +153,7 @@ class Document(Base):
     retention_until: Mapped[date | None] = mapped_column(Date, nullable=True)
     phash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     duplicate_of: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    alerts_sent: Mapped[list] = mapped_column(JSON, default=list)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
