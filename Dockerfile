@@ -20,7 +20,7 @@ RUN pip install -r requirements.txt
 
 COPY app ./app
 COPY agent.manifest.json .
-COPY scripts/submit_agent.py ./scripts/
+COPY scripts/demo_scenario.py scripts/generate_samples.py scripts/submit_agent.py ./scripts/
 
 RUN useradd --create-home --uid 1000 docvault \
  && mkdir -p /data && chown -R docvault:docvault /data
