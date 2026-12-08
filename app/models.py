@@ -151,7 +151,7 @@ class Document(Base):
     payment_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
     legal_hold: Mapped[bool] = mapped_column(Boolean, default=False)
     retention_until: Mapped[date | None] = mapped_column(Date, nullable=True)
-    phash: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    phash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     duplicate_of: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
