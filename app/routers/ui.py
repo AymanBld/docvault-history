@@ -23,6 +23,7 @@ from ..security import (
     open_admin_session, open_tenant_session,
 )
 from ..services.noyau_client import login_with_noyau
+from ..services.tenant_config import DEFAULTS
 
 router = APIRouter(prefix="/ui", include_in_schema=False)
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
@@ -177,3 +178,10 @@ def admin_page(request: Request):
     if current_ui_admin(request) is None:
         return RedirectResponse("/ui/connexion", status_code=303)
     return _render(request, "admin.html")
+
+
+@router.get("/importer", response_class=HTMLResponse)
+def upload_page(request: Request, db: Session = Depends(get_db)):
+    ctx = _guard(request, db)
+    config = {**DEFAULTS, **(ctx.tenant.config or {})}
+    return _render(request, "upload.html", ctx, active="upload", config=config)

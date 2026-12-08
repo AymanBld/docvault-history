@@ -166,7 +166,7 @@
 
   function initShortcuts() {
     let pendingG = 0;
-    const routes = { l: "/ui/documents" };
+    const routes = { i: "/ui/importer", l: "/ui/documents" };
     document.addEventListener("keydown", (e) => {
       const tag = (e.target.tagName || "").toLowerCase();
       const typing = ["input", "textarea", "select"].includes(tag) || e.target.isContentEditable;
@@ -179,8 +179,108 @@
     });
   }
 
+  // -------------------------------------------------------------- Import
+  function formatSize(n) {
+    if (n < 1024) return `${n} o`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} Ko`;
+    return `${(n / 1048576).toFixed(1)} Mo`;
+  }
+
+  async function pollDocument(id) {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      await new Promise((r) => setTimeout(r, attempt < 6 ? 800 : 1500));
+      let doc;
+      try { doc = await api("GET", `/api/v1/documents/${id}`); } catch { continue; }
+      if (doc.statut !== "en_traitement") return doc;
+    }
+    throw new Error("Délai de traitement dépassé");
+  }
+
+  function initUpload() {
+    const zone = $("#dropzone");
+    if (!zone) return;
+    const queue = $("#queue"), tpl = $("#queue-item"), card = $("#queue-card"), summary = $("#queue-summary");
+    let running = 0;
+    const setStep = (item, step, state) => {
+      const el = $(`[data-step="${step}"]`, item);
+      if (el) { el.classList.remove("doing", "done", "fail", "wait"); if (state) el.classList.add(state); }
+    };
+    const update = () => { summary.textContent = running ? `${running} ${T("en cours")}…` : T("Termine"); };
+
+    const render = (item, doc) => {
+      const result = $(".qi-result", item), status = $(".qi-status", item);
+      result.replaceChildren();
+      const link = document.createElement("a"); link.href = `/api/v1/documents/${doc.id}/file`; link.className = "ref"; link.textContent = doc.reference;
+      result.appendChild(link);
+      if (doc.statut === "erreur") {
+        setStep(item, "ocr", "fail"); setStep(item, "classify", null); setStep(item, "archive", null);
+        item.classList.add("error");
+        result.append(" · ", doc.erreur || "Échec");
+        status.innerHTML = `<span class="badge badge-danger">${escapeHtml(T("Erreur"))}</span>`;
+        return;
+      }
+      setStep(item, "ocr", "done");
+      status.textContent = doc.statut === "archive" ? T("Archivé") : T("À valider");
+    };
+
+    async function processOne(file, item) {
+      const form = new FormData();
+      form.append("files", file);
+      form.append("etiquettes", ($("#upload-tags") || {}).value || "");
+      try {
+        const data = await api("POST", "/api/v1/documents", form);
+        if (data.refuses && data.refuses.length) throw Object.assign(new Error(data.refuses[0].erreur), { data: data.refuses[0] });
+        const doc = data.acceptes[0];
+        setStep(item, "upload", "done"); setStep(item, "ocr", "doing"); setStep(item, "classify", "doing");
+        const done = doc.statut === "en_traitement" ? await pollDocument(doc.id) : doc;
+        render(item, done);
+        if (done.statut === "archive") toast(`${done.reference} — ${done.categorie_libelle}`, "success");
+      } catch (err) {
+        setStep(item, "upload", "fail"); item.classList.add("error");
+        const result = $(".qi-result", item);
+        result.textContent = err.message;
+        const existing = err.data && (err.data.document_id || (err.data.refuses && err.data.refuses[0] && err.data.refuses[0].document_id));
+        if (existing) { const a = document.createElement("a"); a.href = `/ui/documents/${existing}`; a.textContent = T("Voir le document existant"); result.append(" · ", a); }
+        $(".qi-status", item).innerHTML = `<span class="badge badge-danger">${escapeHtml(T("Refusé"))}</span>`;
+      }
+    }
+
+    function handle(files) {
+      const list = Array.from(files).slice(0, 20);
+      if (!list.length) return;
+      card.classList.remove("hidden");
+      list.forEach((file) => {
+        const item = tpl.content.firstElementChild.cloneNode(true);
+        $(".qi-name", item).textContent = file.name;
+        $(".qi-size", item).textContent = formatSize(file.size);
+        $(".qi-status", item).innerHTML = '<span class="spinner"></span>';
+        queue.prepend(item);
+        setStep(item, "upload", "doing");
+        running++; update();
+        processOne(file, item).finally(() => { running--; update(); });
+      });
+    }
+
+    ["#file-input"].forEach((sel) => {
+      const input = $(sel);
+      if (input) input.addEventListener("change", () => { handle(input.files); input.value = ""; });
+    });
+    // Glisser-déposer n'importe où sur la page
+    const overlay = document.createElement("div");
+    overlay.className = "drop-overlay";
+    overlay.innerHTML = `<div><svg><use href="#i-upload"/></svg><span></span></div>`;
+    $("span", overlay).textContent = $("strong", zone).textContent;
+    document.body.appendChild(overlay);
+    let depth = 0;
+    window.addEventListener("dragenter", (e) => { if (e.dataTransfer?.types?.includes("Files")) { depth++; document.body.classList.add("dragging"); } });
+    window.addEventListener("dragleave", () => { depth = Math.max(0, depth - 1); if (!depth) document.body.classList.remove("dragging"); });
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("drop", (e) => { e.preventDefault(); depth = 0; document.body.classList.remove("dragging"); if (e.dataTransfer?.files?.length) handle(e.dataTransfer.files); });
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     initGlobal();
+    initUpload();
     
   });
 })();
