@@ -1,0 +1,34 @@
+{
+  "slug": "docvault",
+  "name": "DocVault - Gestion documentaire",
+  "version": "2.0.0",
+  "description": "Agent GED : numerisation OCR (Tesseract, francais/anglais/arabe, detection de l'ecriture et de l'orientation, nettoyage des scans pales et des photos, redressement, PDF/A) des PDF, scans et photos ; classification explicable, tolerante aux erreurs d'OCR et apprenante ; extraction de 5 a 30+ metadonnees algeriennes (NIF, NIS, RC, TVA, lignes de facture, parties, wilaya) ; archivage integre Nextcloud (SHA-256, versions, conservation legale) ; recherche en langage naturel ; circuit d'approbation ; analyses des documents ; rapprochement commande / expedition / facture.",
+  "filiere": "automatisation_metier",
+  "category": "gestion_documentaire",
+  "developer": {
+    "name": "Equipe ANI - ESTIN",
+    "email": "a_allaoua@estin.dz"
+  },
+  "team_name": "Equipe ANI",
+  "pricing_model": "flat_monthly",
+  "price": 0,
+  "resource_requirements": {
+    "cpu": "1",
+    "memory_mb": 1536
+  },
+  "endpoints": {
+    "base_url": "http://localhost:8090",
+    "health": "/health",
+    "activate": "/tenant/activate",
+    "deactivate": "/tenant/deactivate",
+    "status": "/tenant/{tenant_id}/status",
+    "config_schema": "/config-schema",
+    "exchange_notify": "/exchange/notify"
+  },
+  "produces": [],
+  "consumes": [
+    "facture",
+    "commande",
+    "expedition"
+  ]
+}
