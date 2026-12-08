@@ -61,10 +61,10 @@ def apply_workflow(db: Session, ctx: TenantContext, doc: Document, action: str, 
 
 def set_tags(db: Session, ctx: TenantContext, doc: Document, tags: list[str]) -> Document:
     clean = sorted({str(t).strip().lower()[:30] for t in tags if str(t).strip()})[:15]
-    from .search import normalize
+    from .pipeline import refresh_index
 
     doc.tags = clean
-    doc.search_text = normalize(" ".join([doc.filename, doc.ocr_text or "", *(str(v) for v in (doc.fields or {}).values()), *clean]))
+    refresh_index(doc)
     db.commit()
     return doc
 

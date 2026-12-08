@@ -12,9 +12,9 @@ restreinte au tenant appelant.
 """
 from __future__ import annotations
 
+import difflib
 import html
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -22,22 +22,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import DocSource, DocStatus, Document
-
-
-def strip_accents(value: str) -> str:
-    return "".join(ch for ch in unicodedata.normalize("NFKD", value) if not unicodedata.combining(ch))
-
-
-def normalize(value: str) -> str:
-    return " ".join(strip_accents(value).lower().split())
-
-
-def format_dzd(value: float) -> str:
-    return f"{value:,.2f} DZD".replace(",", " ")
-
-
-def category_label(value: str | None) -> str:
-    return value.replace("_", " ").capitalize() if value else ""
+from .amounts import format_dzd
+from .classifier import CATEGORIES, category_label
+from .nlquery import interpret, looks_natural
+from .text_utils import normalize, strip_accents
 
 SORTS = {
     "recent": Document.created_at.desc(),
@@ -128,10 +116,38 @@ def _run(db: Session, tenant_id: str, query: SearchQuery, terms: list[str]) -> t
     return total, list(db.execute(stmt).scalars())
 
 
+def vocabulary(db: Session, tenant_id: str) -> set[str]:
+    rows = db.execute(select(Document.counterparty, Document.doc_number, Document.filename, Document.fields)
+                      .where(Document.tenant_id == tenant_id).limit(5000)).all()
+    words: set[str] = set()
+    for counterparty, number, filename, fields in rows:
+        source = " ".join(filter(None, [counterparty, number, filename.replace("_", " "),
+                                        str((fields or {}).get("mots_cles", "")), str((fields or {}).get("titre", ""))]))
+        words.update(w for w in re.findall(r"[a-z0-9؀-ۿ-]{3,}", normalize(source)))
+    return words
+
+
 def search_documents(db: Session, tenant_id: str, query: SearchQuery) -> dict:
+    if query.q and query.intelligent and looks_natural(query.q):
+        meaning = interpret(query.q)
+        for key, value in meaning.filters.items():
+            if getattr(query, key, None) in (None, False, ""):
+                setattr(query, key, value)
+        query.interpretation = meaning.labels
+        query.q = meaning.text or None
+
     terms = normalize(query.q).split() if query.q else []
     total, items = _run(db, tenant_id, query, terms)
     suggestion = None
+    if total == 0 and terms:
+        vocab = vocabulary(db, tenant_id)
+        corrected = []
+        for term in terms:
+            match = difflib.get_close_matches(term, vocab, n=1, cutoff=0.72) if term not in vocab else [term]
+            corrected.append(match[0] if match else term)
+        if corrected != terms:
+            total, items = _run(db, tenant_id, query, corrected)
+            suggestion = " ".join(corrected) if total else None
     per_page = max(1, min(query.par_page, 200))
     return {"items": items, "total": total, "page": max(1, query.page), "par_page": per_page,
             "pages": max(1, -(-total // per_page)), "suggestion": suggestion,
