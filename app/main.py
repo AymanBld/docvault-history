@@ -8,12 +8,17 @@ from .config import get_settings
 from .database import init_db
 from .envelope import install_exception_handlers
 from .routers import contract, documents
+from .services import jobs
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    yield
+    jobs.recover()
+    try:
+        yield
+    finally:
+        jobs.shutdown()
 
 
 settings = get_settings()
