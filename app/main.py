@@ -1,11 +1,14 @@
-"""Serve the DocVault health contract."""
+"""Serve DocVault with a persistent tenant and session boundary."""
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.middleware.sessions import SessionMiddleware
 
+from .config import get_settings
 from .database import init_db
+from .envelope import install_exception_handlers
+from .routers import contract
 
-from .envelope import install_exception_handlers, ok
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -13,10 +16,11 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="DocVault", lifespan=lifespan)
+settings = get_settings()
+app = FastAPI(title="DocVault", version=settings.agent_version, lifespan=lifespan)
+app.add_middleware(
+    SessionMiddleware, secret_key=settings.session_secret, session_cookie="docvault_session",
+    max_age=8 * 3600, same_site="lax", https_only=settings.session_https_only,
+)
 install_exception_handlers(app)
-
-
-@app.get("/health")
-def health():
-    return ok({"service": "docvault"})
+app.include_router(contract.router)
