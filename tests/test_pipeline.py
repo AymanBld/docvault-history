@@ -65,7 +65,31 @@ def test_recognizes_native_text_and_falls_back_to_ocr(staged_documents, monkeypa
     native = pipeline.ingest_upload(db, tenant, "facture.pdf", make_text_pdf(INVOICE_TEXT), "application/pdf", "test")
     assert pipeline.process_document(db, tenant.id, native.id).ocr_method == "natif"
     assert "FAC-2026-0145" in native.ocr_text
-    monkeypatch.setattr(ocr, "_ocr_image", lambda *_: (CONTRACT_TEXT, 91.0))
+    monkeypatch.setattr(ocr, "ocr_page_image", lambda raw, _: (CONTRACT_TEXT, 91.0, "fixture", 0.0, raw))
+    monkeypatch.setattr(ocr.pytesseract, "image_to_pdf_or_hocr", lambda *_, **__: make_text_pdf(CONTRACT_TEXT))
     scanned = pipeline.ingest_upload(db, tenant, "contrat.pdf", make_scanned_pdf(CONTRACT_TEXT), "application/pdf", "test")
     assert pipeline.process_document(db, tenant.id, scanned.id).ocr_method == "ocr"
     assert "BENALI" in scanned.ocr_text
+
+
+def test_reprocess_image_upload(staged_documents, monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.services import ocr
+
+    db, tenant = staged_documents
+    image = BytesIO()
+    Image.new("RGB", (800, 1000), "white").save(image, "PNG")
+    monkeypatch.setattr(ocr, "ocr_page_image", lambda raw, _: (INVOICE_TEXT, 95.0, "fixture", 0.0, raw))
+    monkeypatch.setattr(ocr.pytesseract, "image_to_pdf_or_hocr", lambda *_, **__: make_text_pdf(INVOICE_TEXT))
+    document = pipeline.ingest_upload(db, tenant, "facture.png", image.getvalue(), "image/png", "test")
+    jobs.submit(tenant.id, document.id)
+    db.refresh(document)
+    assert document.ocr_method == "ocr"
+    assert pipeline.read_file(document, version="ocr").startswith(b"%PDF")
+    assert pipeline.reset_for_reprocess(db, document, "test").status == "en_traitement"
+    assert jobs.recover() == 1
+    db.refresh(document)
+    assert document.status == "a_valider"

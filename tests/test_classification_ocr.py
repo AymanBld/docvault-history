@@ -1,10 +1,12 @@
 """Classement et lecture OCR des documents francais et anglais."""
 from __future__ import annotations
 
+import pymupdf as fitz
 import pytest
 
 from app.services.classifier import WEAK_CONFIDENCE_CAP, classify, repair_ocr_text
 from tests.conftest import CONTRACT_EN_TEXT, CONTRACT_TEXT, INVOICE_EN_TEXT, INVOICE_TEXT
+from app.services.ocr import _langs_for_page, detect_language, native_text_quality, split_langs, to_pdf_bytes
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -57,3 +59,31 @@ def test_french_documents_still_classified():
     assert classify(CONTRACT_TEXT).category == "contrat"
     assert classify(CONTRACT_TEXT).subcategory == "contrat_travail_cdd"
     assert classify(CONTRACT_EN_TEXT).subcategory == "contrat_prestation"
+
+
+def test_script_routing_avoids_arabic_on_latin_pages():
+    assert split_langs("fra+eng+ara") == ("fra+eng", "ara+fra+eng")
+    assert split_langs("fra+eng") == ("fra+eng", None)
+    assert _langs_for_page({"script": "Latin", "script_conf": 9.0}, "fra+eng+ara") == ("fra+eng", "ara+fra+eng")
+    assert _langs_for_page({"script": "Arabic", "script_conf": 4.0}, "fra+eng+ara") == ("ara+fra+eng", "fra+eng")
+    assert _langs_for_page({}, "fra+eng+ara")[0] == "fra+eng"
+
+
+def test_language_detection_knows_english():
+    assert detect_language(CONTRACT_EN_TEXT) == "en"
+    assert detect_language(CONTRACT_TEXT) == "fr"
+
+
+def test_native_text_quality():
+    assert native_text_quality("Facture numero 12 du 3 mars") > 0.6
+    assert native_text_quality("%$# @@ ¤¤ 0x1f ##") < 0.4
+
+
+def test_small_photo_is_scaled_to_a4_page():
+    from PIL import Image
+    import io
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1100, 1550), "white").save(buf, "JPEG")
+    pdf = fitz.open(stream=to_pdf_bytes(buf.getvalue(), "image/jpeg"), filetype="pdf")
+    assert abs(pdf[0].rect.width - 595) < 2  # largeur A4 : le rendu a 300 dpi agrandit la photo

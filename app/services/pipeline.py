@@ -23,12 +23,13 @@ from .tenant_config import validate_config
 
 from .ocr import OCRError, detect_language
 
-from .ocr import extract_text
+from .isolation import extract_text_safely
+from .ocr import SUPPORTED_IMAGE_TYPES, to_pdf_bytes
 
 from .classifier import classify
 
 
-ALLOWED_TYPES = {"application/pdf"}
+ALLOWED_TYPES = {"application/pdf"} | SUPPORTED_IMAGE_TYPES
 _reference_lock = threading.Lock()
 
 
@@ -76,6 +77,11 @@ def tenant_config(tenant: Tenant) -> dict:
 def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
     if content[:4] == b"%PDF":
         return "application/pdf"
+    signatures = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"II*\x00": "image/tiff",
+                  b"MM\x00*": "image/tiff", b"BM": "image/bmp", b"RIFF": "image/webp"}
+    for magic, mime in signatures.items():
+        if content.startswith(magic):
+            return mime
     guessed = mimetypes.guess_type(filename)[0]
     if guessed in ALLOWED_TYPES or declared in ALLOWED_TYPES:
         return "application/octet-stream"  # extension trompeuse : le contenu ne correspond pas
@@ -92,7 +98,7 @@ def ingest_upload(db: Session, tenant: Tenant, filename: str, content: bytes, de
         raise AgentError(f"'{filename}' depasse la taille maximale ({settings.max_upload_mb} Mo)", 413)
     mime = detect_mime(filename, content, declared_type)
     if mime not in ALLOWED_TYPES:
-        raise AgentError(f"'{filename}' : format non pris en charge (PDF)", 415)
+        raise AgentError(f"'{filename}' : format non pris en charge (PDF, PNG, JPEG, TIFF)", 415)
 
     scan = scan_bytes(content)
     if scan.status == "infecte":
@@ -132,6 +138,11 @@ def ingest_upload(db: Session, tenant: Tenant, filename: str, content: bytes, de
 
 def read_file(doc: Document, version: str = "original", verify: bool = True) -> bytes:
     staging = staging_path(doc)
+    if version == "ocr":
+        searchable = staging.with_suffix(".ocr.pdf")
+        if searchable.exists():
+            return searchable.read_bytes()
+        raise AgentError("Aucune version OCR cherchable pour ce document", 404)
     if not staging.exists():
         raise AgentError("Fichier indisponible", 404)
     content = staging.read_bytes()
@@ -156,7 +167,8 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
 
     try:
         content = read_file(doc, verify=True)
-        result = extract_text(content, config["langues_ocr"])
+        pdf_bytes = to_pdf_bytes(content, doc.mime_type)
+        result = extract_text_safely(pdf_bytes, config["langues_ocr"])
     except (OCRError, AgentError) as exc:
         message = getattr(exc, "message", None) or str(exc)
         doc.status = DocStatus.ERREUR.value
@@ -176,9 +188,25 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
     doc.confidence = classification.confidence
     doc.classification_details = {
         **classification.as_dict(), "avertissements": result.warnings,
+        "pages": [{"page": p.number, "methode": p.method, "confiance": p.confidence, "strategie": p.strategy,
+                   "redressement": p.skew} for p in result.pages],
+        "pdf_cherchable": result.searchable_format,
     }
     doc.error = None
 
+    if result.searchable_pdf:
+        staging_path(doc).with_suffix(".ocr.pdf").write_bytes(result.searchable_pdf)
+
     doc.status = DocStatus.A_VALIDER.value
+    db.commit()
+    return doc
+
+
+def reset_for_reprocess(db: Session, doc: Document, actor: str) -> Document:
+    if doc.is_archived:
+        raise AgentError("Document archive : lecture seule", 409)
+    doc.status = DocStatus.EN_TRAITEMENT.value
+    doc.error = None
+    doc.processing_started_at = utcnow()
     db.commit()
     return doc
