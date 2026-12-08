@@ -1,97 +1,64 @@
-"""First tenant-scoped endpoints for PDF deposits and retrieval."""
+"""
+API documents (JSON, enveloppe standard), authentifiee par tenant
+(Bearer tenant_api_key + X-Tenant-Id, ou session de l'interface).
+
+Cycle principal
+    POST   /api/v1/documents                       depot (un ou plusieurs fichiers)
+    GET    /api/v1/documents                       recherche (multicritere, langage naturel, tolerance aux fautes)
+    GET    /api/v1/documents/{id}                  detail
+    PATCH  /api/v1/documents/{id}                  correction categorie / metadonnees
+    POST   /api/v1/documents/{id}/archive          validation humaine + archivage
+    POST   /api/v1/documents/{id}/reprocess        relancer l'OCR
+    POST   /api/v1/documents/{id}/split            decouper un PDF multi-documents
+    POST   /api/v1/documents/{id}/versions         deposer une nouvelle version
+    DELETE /api/v1/documents/{id}                  suppression (non archive)
+Consultation
+    GET    /api/v1/documents/{id}/file             telechargement (controle d'integrite)
+    GET    /api/v1/documents/{id}/pages/{n}        page en PNG (visionneuse)
+    GET    /api/v1/documents/{id}/locate?champ=    position d'une metadonnee dans le document
+    GET    /api/v1/documents/{id}/integrity | /versions | /matching
+Gestion
+    POST   /api/v1/documents/{id}/workflow | /legal-hold | /destroy
+    PUT    /api/v1/documents/{id}/tags
+    GET/POST /api/v1/documents/{id}/comments
+    GET/POST /api/v1/documents/{id}/shares, DELETE /api/v1/shares/{id}
+    POST   /api/v1/documents/bulk                  actions groupees
+    GET    /api/v1/events                          suivi en direct (Server-Sent Events)
+"""
 from __future__ import annotations
 
-import hashlib
-from datetime import date, timedelta
-from pathlib import Path
-from threading import Lock
+import asyncio
+import json
+from datetime import date
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, File, Form, Request, UploadFile
-from fastapi.responses import Response
+from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..database import get_db
+from ..database import SessionLocal, get_db
 from ..envelope import AgentError, ok
-from ..models import Counter, DocStatus, Document, utcnow
+from ..models import DocStatus, Document
 from ..security import TenantContext, require_tenant
-from ..services.tenant_config import validate_config
-from ..services.storage import StorageError, get_storage, tenant_prefix
-from ..services.exports import documents_csv
-from ..services import lifecycle, sharing
-from ..services.search import SearchQuery, document_detail, document_summary, normalize, search_documents, snippet
+from ..services import jobs, lifecycle, pipeline, sharing, viewer
+from ..services.classifier import CATEGORIES
+from ..services.search import (
+    SearchQuery, document_detail, document_summary, search_documents, snippet,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
 MAX_FILES_PER_UPLOAD = 20
-_reference_lock = Lock()
 
 
 def _doc(db: Session, ctx: TenantContext, document_id: str) -> Document:
-    doc = db.scalar(select(Document).where(Document.tenant_id == ctx.id, Document.id == document_id))
-    if doc is None:
-        raise AgentError("Document introuvable", 404)
-    return doc
+    return pipeline.get_document(db, ctx.id, document_id)
 
 
-def _staging_path(doc: Document) -> Path:
-    root = get_settings().staging_dir.resolve()
-    target = (root / doc.tenant_id / f"{doc.id}.bin").resolve()
-    if root not in target.parents:
-        raise AgentError("Chemin de depot invalide", 400)
-    return target
-
-
-def _reference(db: Session, tenant_id: str) -> str:
-    year = utcnow().year
-    counter = db.scalar(select(Counter).where(Counter.tenant_id == tenant_id, Counter.year == year).with_for_update())
-    if counter is None:
-        counter = Counter(tenant_id=tenant_id, year=year, value=0)
-        db.add(counter)
-    counter.value += 1
-    return f"DCV-{year}-{counter.value:06d}"
-
-
-def _ingest(db: Session, ctx: TenantContext, filename: str, content: bytes, tags: list[str], parent: Document | None = None) -> Document:
-    if not content.startswith(b"%PDF-"):
-        raise AgentError("Seuls les fichiers PDF sont acceptes", 400)
-    if len(content) > get_settings().max_upload_bytes:
-        raise AgentError("Fichier trop volumineux", 413)
-    digest = hashlib.sha256(content).hexdigest()
-    filename = (filename.replace("\\", "/").split("/")[-1] or "document.pdf")[:255]
-    with _reference_lock:
-        if db.scalar(select(Document.id).where(Document.tenant_id == ctx.id, Document.sha256 == digest)):
-            raise AgentError("Document deja depose", 409)
-        doc = Document(
-            tenant_id=ctx.id, reference=_reference(db, ctx.id), filename=filename,
-            mime_type="application/pdf", size_bytes=len(content), sha256=digest,
-            status=DocStatus.A_VALIDER.value, tags=tags, search_text=filename.lower(),
-            parent_id=(parent.parent_id or parent.id) if parent else None,
-            version=parent.version + 1 if parent else 1, source="version" if parent else "upload",
-        )
-        db.add(doc)
-        target = None
-        try:
-            db.flush()
-            target = _staging_path(doc)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _staging_path(doc).write_bytes(content)
-            if parent:
-                parent.superseded_by = doc.id
-            db.commit()
-        except IntegrityError as exc:
-            db.rollback()
-            if target is not None:
-                target.unlink(missing_ok=True)
-            raise AgentError("Conflit lors du depot", 409) from exc
-        except OSError as exc:
-            db.rollback()
-            if target is not None:
-                target.unlink(missing_ok=True)
-            raise AgentError("Impossible de conserver le fichier", 503) from exc
-    return doc
+@router.get("/categories")
+def categories(ctx: TenantContext = Depends(require_tenant)):
+    return ok([{"code": c.code, "libelle": c.label, "icone": c.icon, "dossier": c.folder} for c in CATEGORIES.values()])
 
 
 @router.post("/documents")
@@ -103,17 +70,25 @@ async def upload_documents(
 ):
     if len(files) > MAX_FILES_PER_UPLOAD:
         raise AgentError(f"{MAX_FILES_PER_UPLOAD} fichiers maximum par depot", 400)
-    tags = [tag.strip() for tag in etiquettes.split(",") if tag.strip()]
+    tags = [t for t in etiquettes.split(",") if t.strip()]
     accepted, rejected = [], []
     for upload in files:
-        content = await upload.read(get_settings().max_upload_bytes + 1)
+        content = await upload.read()
         try:
-            accepted.append(document_summary(_ingest(db, ctx, upload.filename or "document.pdf", content, tags)))
+            doc = pipeline.ingest_upload(db, ctx.tenant, upload.filename or "document", content,
+                                         upload.content_type, ctx.actor, tags=tags)
         except AgentError as exc:
             db.rollback()
-            rejected.append({"fichier": upload.filename, "erreur": exc.message})
+            rejected.append({"fichier": upload.filename, "erreur": exc.message, **(exc.data or {})})
+            continue
+        accepted.append(document_summary(doc))
+    for item in accepted:
+        jobs.submit(ctx.id, item["id"])
+    if accepted:
+        accepted = [document_summary(pipeline.get_document(db, ctx.id, a["id"])) for a in accepted]
     if not accepted and rejected:
-        raise AgentError(rejected[0]["erreur"], 400, {"acceptes": [], "refuses": rejected})
+        raise AgentError(rejected[0]["erreur"] if len(rejected) == 1 else "Aucun fichier accepte", 400,
+                         {"acceptes": [], "refuses": rejected})
     return ok({"acceptes": accepted, "refuses": rejected})
 
 
@@ -160,99 +135,53 @@ def list_documents(request: Request, ctx: TenantContext = Depends(require_tenant
     return ok(result)
 
 
-@router.get("/documents/export.csv")
-def export_documents(request: Request, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
-    query = build_query({**request.query_params, "par_page": "200", "page": "1"})
-    result = search_documents(db, ctx.id, query)
-    return Response(documents_csv(result["items"]), media_type="text/csv", headers={
-        "Content-Disposition": 'attachment; filename="documents.csv"', "Cache-Control": "private, no-store",
-    })
-
-
 @router.get("/documents/{document_id}")
 def get_document(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
     return ok(document_detail(_doc(db, ctx, document_id)))
 
 
-def _read_file(doc: Document) -> bytes:
-    try:
-        content = (get_storage().get(doc.storage_path) if doc.storage_path else _staging_path(doc).read_bytes())
-    except (FileNotFoundError, StorageError) as exc:
-        raise AgentError("Fichier introuvable", 404) from exc
-    if hashlib.sha256(content).hexdigest() != doc.sha256:
-        raise AgentError("Le fichier ne correspond plus a son empreinte", 409)
-    return content
-
-
-def _archive(db: Session, doc: Document, actor: str) -> Document:
-    if doc.is_archived:
-        return doc
-    content = _read_file(doc)
-    storage = get_storage()
-    prefix = tenant_prefix(doc.tenant_id)
-    key = f"{prefix}/{doc.created_at:%Y/%m}/{doc.reference}_{doc.filename}"
-    try:
-        storage.put(key, content, doc.mime_type)
-        if hashlib.sha256(storage.get(key)).hexdigest() != doc.sha256:
-            raise StorageError("L'empreinte de l'archive diverge")
-    except (OSError, StorageError) as exc:
-        try:
-            storage.delete(key)
-        except (OSError, StorageError):
-            pass
-        raise AgentError("Impossible de verifier le stockage de l'archive", 503) from exc
-    doc.storage_backend = storage.name
-    doc.storage_path = key
-    doc.status = DocStatus.ARCHIVE.value
-    doc.archived_at = utcnow()
-    doc.validated_by = actor
-    doc.retention_until = date.today() + timedelta(days=3650)
-    db.commit()
-    _staging_path(doc).unlink(missing_ok=True)
-    return doc
-
-
-def _delete(db: Session, doc: Document) -> None:
-    if doc.is_archived:
-        raise AgentError("Un document archive ne peut pas etre supprime", 409)
-    _staging_path(doc).unlink(missing_ok=True)
-    db.delete(doc)
-    db.commit()
+@router.patch("/documents/{document_id}")
+def patch_document(document_id: str, body: dict = Body(...), ctx: TenantContext = Depends(require_tenant),
+                   db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    fields = body.get("metadonnees")
+    if fields is not None and not isinstance(fields, dict):
+        raise AgentError("'metadonnees' doit etre un objet", 422)
+    doc = pipeline.update_document(db, doc, ctx.user_label or ctx.actor, category=body.get("categorie"), fields=fields)
+    return ok(document_detail(doc))
 
 
 @router.post("/documents/{document_id}/archive")
 def archive(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
-    return ok(document_detail(_archive(db, _doc(db, ctx, document_id), ctx.actor)))
+    return ok(document_detail(pipeline.validate_and_archive(db, _doc(db, ctx, document_id), ctx.actor)))
 
 
-@router.get("/documents/{document_id}/integrity")
-def integrity(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+@router.post("/documents/{document_id}/reprocess")
+def reprocess(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
     doc = _doc(db, ctx, document_id)
-    content = _read_file(doc)
-    return ok({"integre": True, "sha256_attendu": doc.sha256, "sha256_calcule": hashlib.sha256(content).hexdigest()})
+    if doc.source == "bus":
+        raise AgentError("Une facture recue du noyau n'a pas de traitement OCR", 409)
+    doc = pipeline.reset_for_reprocess(db, doc, ctx.actor)
+    jobs.submit(ctx.id, doc.id)
+    return ok(document_summary(pipeline.get_document(db, ctx.id, doc.id)))
 
 
-@router.get("/documents/{document_id}/file")
-def download(document_id: str, inline: bool = False, ctx: TenantContext = Depends(require_tenant),
-             db: Session = Depends(get_db)):
-    doc = _doc(db, ctx, document_id)
-    content = _read_file(doc)
-    disposition = "inline" if inline else "attachment"
-    return Response(content, media_type=doc.mime_type, headers={
-        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(doc.filename)}",
-        "X-Content-SHA256": doc.sha256, "X-Integrity": "verified",
-        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
-    })
+@router.post("/documents/{document_id}/split")
+def split(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    parts = pipeline.split_document(db, ctx.tenant, _doc(db, ctx, document_id), ctx.actor)
+    for part in parts:
+        jobs.submit(ctx.id, part.id)
+    return ok({"parties": [document_summary(pipeline.get_document(db, ctx.id, p.id)) for p in parts]})
 
 
 @router.post("/documents/{document_id}/versions")
 async def new_version(document_id: str, file: UploadFile = File(...), ctx: TenantContext = Depends(require_tenant),
                       db: Session = Depends(get_db)):
     doc = _doc(db, ctx, document_id)
-    if doc.superseded_by:
-        raise AgentError("Une version plus recente existe", 409)
-    new = _ingest(db, ctx, file.filename or doc.filename, await file.read(), doc.tags, parent=doc)
-    return ok(document_summary(new))
+    new = pipeline.create_version(db, ctx.tenant, doc, file.filename or doc.filename, await file.read(),
+                                  file.content_type, ctx.actor)
+    jobs.submit(ctx.id, new.id)
+    return ok(document_summary(pipeline.get_document(db, ctx.id, new.id)))
 
 
 @router.get("/documents/{document_id}/versions")
@@ -268,8 +197,50 @@ def versions(document_id: str, ctx: TenantContext = Depends(require_tenant), db:
 @router.delete("/documents/{document_id}")
 def delete(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
     ctx.require("delete")
-    _delete(db, _doc(db, ctx, document_id))
+    pipeline.delete_document(db, _doc(db, ctx, document_id), ctx.actor)
     return ok({"supprime": True})
+
+
+@router.get("/documents/{document_id}/file")
+def download(document_id: str, version: str = Query("original", pattern="^(original|ocr)$"), inline: bool = False,
+             ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    content = pipeline.read_file(doc, version=version)
+    filename = doc.filename if version == "original" else f"{doc.reference}_ocr.pdf"
+    mime = doc.mime_type if version == "original" else "application/pdf"
+    return Response(content, media_type=mime, headers={
+        "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(filename)}",
+        "X-Content-SHA256": pipeline.sha256(content),
+        "X-Integrity": "verified" if version == "original" else "n/a",
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/documents/{document_id}/pages")
+def pages(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    return ok({"pages": viewer.page_count(doc)})
+
+
+@router.get("/documents/{document_id}/pages/{number}")
+def page_image(document_id: str, number: int, zoom: float = 1.4, ctx: TenantContext = Depends(require_tenant),
+               db: Session = Depends(get_db)):
+    png = viewer.render_page(_doc(db, ctx, document_id), number, zoom)
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.get("/documents/{document_id}/locate")
+def locate(document_id: str, champ: str | None = None, valeur: str | None = None,
+           ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    value = (doc.fields or {}).get(champ) if champ else valeur
+    return ok({"zones": viewer.locate(doc, value)})
+
+
+@router.get("/documents/{document_id}/integrity")
+def integrity(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    return ok(pipeline.verify_integrity(db, _doc(db, ctx, document_id), ctx.actor))
+
 
 
 @router.post("/documents/{document_id}/workflow")
@@ -329,7 +300,7 @@ def _share_json(link, token: str | None = None) -> dict:
 @router.post("/documents/{document_id}/shares")
 def create_share(document_id: str, body: dict = Body(...), ctx: TenantContext = Depends(require_tenant),
                  db: Session = Depends(get_db)):
-    max_days = validate_config({}, ctx.tenant.config)["duree_max_partage_jours"]
+    max_days = pipeline.tenant_config(ctx.tenant)["duree_max_partage_jours"]
     link, token = sharing.create_link(db, ctx, _doc(db, ctx, document_id), int(body.get("jours") or 7),
                                       body.get("mot_de_passe") or None, body.get("max_telechargements"), max_days)
     return ok(_share_json(link, token))
@@ -354,7 +325,7 @@ def bulk(body: dict = Body(...), ctx: TenantContext = Depends(require_tenant), d
     action = body.get("action")
     if not isinstance(ids, list) or not ids or len(ids) > 200:
         raise AgentError("Selection invalide (1 a 200 documents)", 422)
-    if action not in {"archiver", "etiqueter", "supprimer"}:
+    if action not in {"archiver", "etiqueter", "supprimer", "retraiter"}:
         raise AgentError("Action groupee inconnue", 422)
     if action == "supprimer":
         ctx.require("delete")
@@ -363,11 +334,14 @@ def bulk(body: dict = Body(...), ctx: TenantContext = Depends(require_tenant), d
         try:
             doc = _doc(db, ctx, str(document_id))
             if action == "archiver":
-                _archive(db, doc, ctx.actor)
+                pipeline.validate_and_archive(db, doc, ctx.actor)
             elif action == "etiqueter":
                 lifecycle.set_tags(db, ctx, doc, sorted(set((doc.tags or []) + list(body.get("etiquettes") or []))))
             elif action == "supprimer":
-                _delete(db, doc)
+                pipeline.delete_document(db, doc, ctx.actor)
+            elif action == "retraiter":
+                pipeline.reset_for_reprocess(db, doc, ctx.actor)
+                jobs.submit(ctx.id, doc.id)
             done.append(document_id)
         except AgentError as exc:
             db.rollback()
@@ -375,32 +349,43 @@ def bulk(body: dict = Body(...), ctx: TenantContext = Depends(require_tenant), d
     return ok({"traites": done, "erreurs": errors})
 
 
-@router.patch("/documents/{document_id}")
-def patch_document(document_id: str, body: dict = Body(...), ctx: TenantContext = Depends(require_tenant),
-                   db: Session = Depends(get_db)):
-    doc = _doc(db, ctx, document_id)
-    incoming = body.get("metadonnees")
-    if incoming is not None and not isinstance(incoming, dict):
-        raise AgentError("'metadonnees' doit etre un objet", 422)
-    category = body.get("categorie")
-    if category is not None and (not isinstance(category, str) or not category or len(category) > 32):
-        raise AgentError("Categorie invalide", 422)
+@router.get("/events")
+async def events(request: Request, ctx: TenantContext = Depends(require_tenant)):
+    """Flux SSE : statut des documents modifies (suivi en direct dans l'interface)."""
+    tenant_id = ctx.id
 
-    current = dict(doc.fields or {})
-    changes = {}
-    for name, value in (incoming or {}).items():
-        if current.get(name) != value:
-            changes[name] = {"avant": current.get(name), "apres": value}
-            current[name] = value
-    if category is not None and category != doc.category:
-        changes["categorie"] = {"avant": doc.category, "apres": category}
-        doc.category = category
-    if changes:
-        doc.fields = current
-        doc.search_text = normalize(" ".join([doc.filename, doc.ocr_text or "", *(str(value) for value in current.values()),
-                                               *(doc.tags or [])]))
-        doc.metadata_history = (doc.metadata_history or []) + [{
-            "date": utcnow().isoformat(), "acteur": ctx.user_label or ctx.actor, "changements": changes,
-        }]
-        db.commit()
-    return ok(document_detail(doc))
+    def snapshot() -> dict:
+        with SessionLocal() as db:
+            rows = db.execute(select(Document.id, Document.status, Document.updated_at).where(
+                Document.tenant_id == tenant_id, Document.updated_at.is_not(None))
+                .order_by(Document.updated_at.desc()).limit(200)).all()
+        return {doc_id: f"{status}|{updated}" for doc_id, status, updated in rows}
+
+    async def stream():
+        previous = await asyncio.to_thread(snapshot)
+        yield "retry: 3000\n\n"
+        for _ in range(600):  # 20 minutes maximum, le navigateur se reconnecte ensuite
+            if await request.is_disconnected():
+                break
+            await asyncio.sleep(2)
+            current = await asyncio.to_thread(snapshot)
+            changed = [doc_id for doc_id, state in current.items() if previous.get(doc_id) != state]
+            if changed:
+                with SessionLocal() as db:
+                    docs = db.execute(select(Document).where(Document.id.in_(changed[:50]),
+                                                             Document.tenant_id == tenant_id)).scalars().all()
+                    payload = [document_summary(d) for d in docs]
+                yield f"event: documents\ndata: {json.dumps(payload, default=str)}\n\n"
+            else:
+                yield ": ping\n\n"
+            previous = current
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/queue")
+def queue(ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    pending = db.execute(select(Document.id).where(Document.tenant_id == ctx.id,
+                                                   Document.status == DocStatus.EN_TRAITEMENT.value)).scalars().all()
+    return ok({"en_traitement": len(pending)})
