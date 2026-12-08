@@ -7,7 +7,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .config import get_settings
 from .database import init_db
 from .envelope import install_exception_handlers
-from .routers import contract
+from .routers import contract, documents
 
 
 @asynccontextmanager
@@ -24,3 +24,4 @@ app.add_middleware(
 )
 install_exception_handlers(app)
 app.include_router(contract.router)
+app.include_router(documents.router)
