@@ -17,6 +17,7 @@ from ..database import get_db
 from ..envelope import AgentError, ok
 from ..models import Counter, DocStatus, Document, utcnow
 from ..security import TenantContext, require_tenant
+from ..services.storage import StorageError, get_storage, tenant_prefix
 from ..services.search import SearchQuery, document_detail, document_summary, search_documents
 
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
@@ -129,16 +130,63 @@ def get_document(document_id: str, ctx: TenantContext = Depends(require_tenant),
     return ok(document_detail(_doc(db, ctx, document_id)))
 
 
+def _read_file(doc: Document) -> bytes:
+    try:
+        content = (get_storage().get(doc.storage_path) if doc.storage_path else _staging_path(doc).read_bytes())
+    except (FileNotFoundError, StorageError) as exc:
+        raise AgentError("Fichier introuvable", 404) from exc
+    if hashlib.sha256(content).hexdigest() != doc.sha256:
+        raise AgentError("Le fichier ne correspond plus a son empreinte", 409)
+    return content
+
+
+def _archive(db: Session, doc: Document, actor: str) -> Document:
+    if doc.is_archived:
+        return doc
+    content = _read_file(doc)
+    storage = get_storage()
+    prefix = tenant_prefix(doc.tenant_id)
+    key = f"{prefix}/{doc.created_at:%Y/%m}/{doc.reference}_{doc.filename}"
+    try:
+        storage.put(key, content, doc.mime_type)
+        if hashlib.sha256(storage.get(key)).hexdigest() != doc.sha256:
+            raise StorageError("L'empreinte de l'archive diverge")
+    except (OSError, StorageError) as exc:
+        try:
+            storage.delete(key)
+        except (OSError, StorageError):
+            pass
+        raise AgentError("Impossible de verifier le stockage de l'archive", 503) from exc
+    doc.storage_backend = storage.name
+    doc.storage_path = key
+    doc.status = DocStatus.ARCHIVE.value
+    doc.archived_at = utcnow()
+    doc.validated_by = actor
+    db.commit()
+    _staging_path(doc).unlink(missing_ok=True)
+    return doc
+
+
+@router.post("/documents/{document_id}/archive")
+def archive(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    return ok(document_detail(_archive(db, _doc(db, ctx, document_id), ctx.actor)))
+
+
+@router.get("/documents/{document_id}/integrity")
+def integrity(document_id: str, ctx: TenantContext = Depends(require_tenant), db: Session = Depends(get_db)):
+    doc = _doc(db, ctx, document_id)
+    content = _read_file(doc)
+    return ok({"integre": True, "sha256_attendu": doc.sha256, "sha256_calcule": hashlib.sha256(content).hexdigest()})
+
+
 @router.get("/documents/{document_id}/file")
 def download(document_id: str, inline: bool = False, ctx: TenantContext = Depends(require_tenant),
              db: Session = Depends(get_db)):
     doc = _doc(db, ctx, document_id)
-    try:
-        content = _staging_path(doc).read_bytes()
-    except OSError as exc:
-        raise AgentError("Fichier introuvable", 404) from exc
+    content = _read_file(doc)
     disposition = "inline" if inline else "attachment"
     return Response(content, media_type=doc.mime_type, headers={
         "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(doc.filename)}",
+        "X-Content-SHA256": doc.sha256, "X-Integrity": "verified",
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     })
