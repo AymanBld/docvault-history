@@ -1,0 +1,23 @@
+{# Graphiques SVG : geometrie calculee par services/charts.py. Info-bulles au survol (app.js) + tableau de donnees. #}
+
+{% macro columns(chart, title, unit='') -%}
+<div class="chart" data-chart="columns" data-unit="{{ unit }}">
+  <svg viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img" aria-label="{{ title }}">
+    {% for tk in chart.ticks %}
+      <line class="{{ 'baseline' if loop.first else 'gridline' }}" x1="{{ chart.left }}" x2="{{ chart.right }}" y1="{{ tk.y }}" y2="{{ tk.y }}"/>
+      <text class="tick" x="{{ chart.left - 8 }}" y="{{ tk.y + 4 }}" text-anchor="end">{{ tk.label }}</text>
+    {% endfor %}
+    {% for b in chart.bars %}
+      {% if b.path %}<path class="colbar" d="{{ b.path }}"/>{% endif %}
+      {% if loop.index0 == chart.pic %}<text class="barval" x="{{ b.cx }}" y="{{ b.y - 6 }}" text-anchor="middle">{{ b.valeur | compact }}</text>{% endif %}
+      <text class="tick" x="{{ b.cx }}" y="{{ chart.bottom + 18 }}" text-anchor="middle">{{ b.label }}</text>
+      <rect class="hit" x="{{ b.hit_x }}" y="{{ chart.top }}" width="{{ b.hit_w }}" height="{{ chart.bottom - chart.top }}" tabindex="0"
+            data-cx="{{ b.cx }}" data-label="{{ b.label }}" data-values='{{ [{"nom": title, "classe": "s1", "valeur": b.valeur}] | tojson }}'/>
+    {% endfor %}
+  </svg>
+  <div class="chart-tip" role="status"></div>
+  <details class="table-view"><summary>{{ t("Voir les données en tableau") }}</summary>
+    <table class="table table-compact"><tbody>{% for b in chart.bars %}<tr><td>{{ b.label }}</td><td class="num">{{ b.valeur }}</td></tr>{% endfor %}</tbody></table>
+  </details>
+</div>
+{%- endmacro %}

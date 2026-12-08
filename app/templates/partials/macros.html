@@ -1,0 +1,64 @@
+{% macro status_badge(status) -%}
+{%- set s = STATUS_LABELS.get(status, (status, 'neutral', 'info')) -%}
+<span class="badge badge-{{ s[1] }}">{% if status == 'en_traitement' %}<span class="spinner"></span>{% else %}<svg><use href="#i-{{ s[2] }}"/></svg>{% endif %}{{ t(s[0]) }}</span>
+{%- endmacro %}
+
+{% macro category_chip(code, sub=None) -%}
+{%- set c = CATEGORIES.get(code or 'autre') -%}
+<span class="chip chip-{{ c.code }}"><svg><use href="#i-{{ c.icon }}"/></svg>{{ t(c.label) }}</span>
+{%- if sub %} <span class="sub-label">{{ sub | replace('_', ' ') }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro confidence(value) -%}
+{%- if value is not none -%}
+{%- set level = 'high' if value >= 0.8 else ('mid' if value >= 0.6 else 'low') -%}
+<span class="meter meter-{{ level }}" title="{{ t('Confiance de classification') }}"><span class="meter-bar w-{{ ((value * 20) | round(0) | int) * 5 }}"></span><em>{{ value | pct }}</em></span>
+{%- else -%}<span class="muted">-</span>{%- endif -%}
+{%- endmacro %}
+
+{% macro empty_state(icon, title, text='', action_href=None, action_label=None) -%}
+<div class="empty-state">
+  <span class="icon"><svg><use href="#i-{{ icon }}"/></svg></span>
+  <strong>{{ title }}</strong>
+  {% if text %}<p>{{ text }}</p>{% endif %}
+  {% if action_href %}<a class="btn btn-primary btn-sm" href="{{ action_href }}">{{ action_label }}</a>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro doc_table(items, compact=False, selectable=False, terms=None) -%}
+<div class="table-wrap">
+<table class="table {{ 'table-compact' if compact }}">
+  <thead>
+    <tr>
+      {% if selectable %}<th class="check"><input type="checkbox" data-select-all aria-label="{{ t('Tout sélectionner') }}"></th>{% endif %}
+      <th>{{ t("Référence") }}</th><th>{{ t("Document") }}</th>
+      {% if not compact %}<th>{{ t("Catégorie") }}</th>{% endif %}
+      <th class="num">{{ t("Montant") }}</th>{% if not compact %}<th>{{ t("Confiance") }}</th>{% endif %}<th>{{ t("Statut") }}</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for d in items %}
+    <tr class="row-link" data-href="/ui/documents/{{ d.id }}" data-doc-id="{{ d.id }}" data-status="{{ d.status }}">
+      {% if selectable %}<td class="check"><input type="checkbox" data-select value="{{ d.id }}" aria-label="{{ d.reference }}"></td>{% endif %}
+      <td><a href="/ui/documents/{{ d.id }}" class="ref">{{ d.reference }}</a>
+        {% if d.version and d.version > 1 %}<span class="tag tag-muted" title="{{ t('Version') }}">v{{ d.version }}</span>{% endif %}</td>
+      <td><div class="doc-cell">
+        <strong>{{ d.fields.get('titre') if d.fields and d.fields.get('titre') and not d.doc_number else (d.doc_number or d.filename) }}</strong>
+        <small>{% if d.doc_date %}{{ d.doc_date | date_fr }} · {% endif %}{{ d.filename }}{% if d.source != 'upload' %} · {{ t(SOURCE_LABELS.get(d.source, d.source)) }}{% endif %}</small>
+        {% if compact and d.category %}<span class="doc-cat">{{ category_chip(d.category) }}</span>{% endif %}
+        {% if terms %}{% set snip = d.ocr_text | snippet(terms) %}{% if snip %}<span class="snippet">{{ snip }}</span>{% endif %}{% endif %}
+        {% if d.tags %}<span class="actions">{% for tg in d.tags[:4] %}<span class="tag">{{ tg }}</span>{% endfor %}</span>{% endif %}
+      </div></td>
+      {% if not compact %}<td>{% if d.category %}{{ category_chip(d.category) }}{% else %}<span class="muted">…</span>{% endif %}
+        {% if d.duplicate_of %}<span class="badge badge-warning" title="{{ t('Doublon probable') }}"><svg><use href="#i-copy"/></svg></span>{% endif %}</td>{% endif %}
+      <td class="num">{{ d.amount_ttc | dzd if d.amount_ttc is not none else '-' }}</td>
+      {% if not compact %}<td>{{ confidence(d.confidence) }}</td>{% endif %}
+      <td>{{ status_badge(d.status) }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8" class="empty">{{ t("Aucun document.") }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{%- endmacro %}
