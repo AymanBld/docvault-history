@@ -14,12 +14,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
 from .config import get_settings
 from .database import init_db
 from .envelope import install_exception_handlers
-from .routers import admin, business, contract, documents
+from .routers import admin, business, contract, documents, public, ui
 from .services import jobs, scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
@@ -74,8 +76,23 @@ def create_app() -> FastAPI:
         return response
 
     install_exception_handlers(app)
-    for module in (contract, documents, business, admin):
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    for module in (contract, documents, business, admin, public, ui):
         app.include_router(module.router)
+
+    @app.get("/", include_in_schema=False)
+    def root():
+        return RedirectResponse("/ui", status_code=307)
+
+    @app.get("/sw.js", include_in_schema=False)
+    def service_worker():
+        # Le service worker doit etre servi a la racine pour couvrir /ui (application installable).
+        return FileResponse(STATIC_DIR / "js" / "sw.js", media_type="text/javascript",
+                            headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def manifest():
+        return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
 
     return app
 

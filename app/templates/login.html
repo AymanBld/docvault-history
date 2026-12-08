@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}{{ t("Connexion") }}{% endblock %}
+{% block body_class %}auth{% endblock %}
+{% block layout %}
+<div class="auth-wrap">
+  <section class="auth-hero">
+    <div>
+      <div class="brand brand-light">
+        <span class="brand-mark"><svg><use href="#i-logo"/></svg></span>
+        <span class="brand-text"><strong>DocVault</strong><small>{{ t("Agent de gestion documentaire") }}</small></span>
+      </div>
+      <h1>{{ t("Vos factures, contrats et documents administratifs, retrouvés en une seconde.") }}</h1>
+      <p class="lead">{{ t("Numérisez, laissez DocVault lire et classer, validez en un clic : l'archive est intègre, isolée et toujours consultable.") }}</p>
+      <ul class="hero-points">
+        <li><span><svg><use href="#i-eye"/></svg></span><div>{{ t("OCR Tesseract français, anglais et arabe") }}<small>{{ t("Photos, scans et PDF natifs, redressement automatique") }}</small></div></li>
+        <li><span><svg><use href="#i-sparkle"/></svg></span><div>{{ t("Classement et extraction automatiques") }}<small>{{ t("NIF, NIS, RC, TVA, lignes de facture, parties d'un contrat") }}</small></div></li>
+        <li><span><svg><use href="#i-cloud"/></svg></span><div>{{ t("Archivage intègre dans Nextcloud") }}<small>{{ t("Empreinte SHA-256, versions, conservation légale") }}</small></div></li>
+        <li><span><svg><use href="#i-shield"/></svg></span><div>{{ t("Isolation stricte de chaque entreprise") }}<small>{{ t("Clés chiffrées, sessions sécurisées, aucun service externe") }}</small></div></li>
+      </ul>
+    </div>
+    <p class="auth-foot">DocVault {{ app_version }} · {{ t("Plateforme multi-agents") }} · ESTIN</p>
+  </section>
+
+  <section class="auth-panel">
+    <div class="auth-top">
+      <button class="icon-btn" type="button" data-toggle-theme aria-label="{{ t('Thème') }}"><svg><use href="#i-moon"/></svg></button>
+      <details class="menu">
+        <summary class="icon-btn" aria-label="{{ t('Langue') }}"><svg><use href="#i-globe"/></svg></summary>
+        <div class="menu-panel">{% for code, info in LANGUAGES.items() %}<a href="/ui/langue/{{ code }}" class="{{ 'on' if code == lang }}">{{ info[0] }}</a>{% endfor %}</div>
+      </details>
+    </div>
+    <div class="auth-card">
+      <div>
+        <h2>{{ t("Connexion") }}</h2>
+        <p class="muted">{{ t("Réservé aux entreprises abonnées à DocVault depuis le catalogue de la plateforme.") }}</p>
+      </div>
+      {% if erreur %}<div class="alert alert-danger" role="alert"><svg><use href="#i-alert"/></svg><div class="alert-body">{{ t(erreur) }}</div></div>{% endif %}
+
+      <div class="segmented" role="tablist">
+        <button type="button" class="{{ 'active' if mode == 'noyau' }}" data-tab="noyau">{{ t("Compte de la plateforme") }}</button>
+        <button type="button" class="{{ 'active' if mode == 'admin' }}" data-tab="admin">{{ t("Administrateur") }}</button>
+      </div>
+
+      <form method="post" action="/ui/connexion" class="tab-panel {{ 'hidden' if mode != 'noyau' }}" data-panel="noyau">
+        <input type="hidden" name="mode" value="noyau">
+        <label class="field"><span>{{ t("E-mail") }}</span><input type="email" name="email" autocomplete="username" required></label>
+        <label class="field"><span>{{ t("Mot de passe") }}</span><input type="password" name="password" autocomplete="current-password" required></label>
+        <p class="small muted">{{ t("Administrateur d'entreprise : tous les droits. Utilisateur : consultation, import et validation. Administrateur de la plateforme : supervision de l'agent.") }}</p>
+        <button class="btn btn-primary btn-lg btn-block" type="submit">{{ t("Se connecter avec la plateforme") }}</button>
+      </form>
+
+      <form method="post" action="/ui/connexion" class="tab-panel {{ 'hidden' if mode != 'admin' }}" data-panel="admin">
+        <input type="hidden" name="mode" value="admin">
+        <label class="field"><span>{{ t("Jeton administrateur") }}</span>
+          <input type="password" name="admin_token" autocomplete="off" required>
+          <small>{{ t("Variable DOCVAULT_ADMIN_TOKEN du serveur. Vous pouvez aussi utiliser un compte administrateur de la plateforme (onglet précédent).") }}</small></label>
+        <button class="btn btn-primary btn-lg btn-block" type="submit">{{ t("Accéder à la supervision") }}</button>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

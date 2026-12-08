@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ t("Document partagé") }}{% endblock %}
+{% block body_class %}auth{% endblock %}
+{% block layout %}
+<div class="auth-panel share-page">
+  <div class="auth-card">
+    <div class="brand"><span class="brand-mark"><svg><use href="#i-logo"/></svg></span>
+      <span class="brand-text"><strong>DocVault</strong><small>{{ t("Document partagé") }}</small></span></div>
+    {% if erreur and not doc %}
+      <div class="alert alert-danger"><svg><use href="#i-alert"/></svg><div class="alert-body">{{ t(erreur) }}</div></div>
+    {% else %}
+      <div class="card">
+        <h2>{{ doc.filename }}</h2>
+        <dl class="facts">
+          <div><dt>{{ t("Référence") }}</dt><dd class="ref">{{ doc.reference }}</dd></div>
+          <div><dt>{{ t("Taille") }}</dt><dd>{{ doc.size_bytes | filesize }}</dd></div>
+          <div><dt>{{ t("Partagé par") }}</dt><dd>{{ link.created_by }}</dd></div>
+          <div><dt>{{ t("Lien valable jusqu'au") }}</dt><dd>{{ link.expires_at.strftime('%d/%m/%Y %H:%M') }}</dd></div>
+          <div><dt>SHA-256</dt><dd class="hash">{{ doc.sha256[:32] }}…</dd></div>
+        </dl>
+      </div>
+      {% if erreur %}<div class="alert alert-danger"><svg><use href="#i-alert"/></svg><div class="alert-body">{{ t(erreur) }}</div></div>{% endif %}
+      <form method="post" action="/partage/{{ token }}">
+        {% if link.password_hash %}<label class="field"><span>{{ t("Mot de passe") }}</span><input type="password" name="mot_de_passe" required autofocus></label>{% endif %}
+        <button class="btn btn-primary btn-lg btn-block" type="submit"><svg><use href="#i-download"/></svg>{{ t("Télécharger le document") }}</button>
+      </form>
+      <p class="small muted">{{ t("L'intégrité du fichier est vérifiée avant l'envoi. Ce téléchargement est enregistré dans le journal de l'entreprise.") }}</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
