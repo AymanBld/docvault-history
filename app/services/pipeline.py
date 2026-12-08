@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import re
 import threading
+from datetime import date
 from pathlib import Path
 
 from sqlalchemy import select
@@ -26,7 +28,11 @@ from .ocr import OCRError, detect_language
 from .isolation import extract_text_safely
 from .ocr import SUPPORTED_IMAGE_TYPES, to_pdf_bytes
 
-from .classifier import classify
+from .classifier import category_label, classify
+
+from .extractor import extract_fields
+
+from .text_utils import normalize
 
 
 ALLOWED_TYPES = {"application/pdf"} | SUPPORTED_IMAGE_TYPES
@@ -72,6 +78,82 @@ def staging_path(doc: Document) -> Path:
 
 def tenant_config(tenant: Tenant) -> dict:
     return validate_config(None, tenant.config or {})
+
+
+def _name_key(name: str | None) -> str | None:
+    if not name:
+        return None
+    key = re.sub(r"\b(sarl|eurl|spa|snc|ets|epe|epic|la|le|l)\b", " ", normalize(name))
+    key = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", key).strip()
+    return key[:80] or None
+
+
+def invoice_direction(fields: dict, profile: dict) -> str:
+    """'vente' si l'entreprise (profil : raison sociale, NIF) est l'emettrice de la facture, sinon 'achat'."""
+    own_nif = re.sub(r"\D", "", profile.get("nif_entreprise") or "")
+    if own_nif and fields.get("nif_emetteur") == own_nif:
+        return "vente"
+    own_name = _name_key(profile.get("raison_sociale"))
+    return "vente" if own_name and own_name == _name_key(fields.get("emetteur")) else "achat"
+
+
+def _first_value(fields: dict, *keys: str):
+    for key in keys:
+        value = fields.get(key)
+        if value not in (None, "", False):
+            return value
+    return None
+
+
+def parse_date(value) -> date | None:
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        pass
+    m = re.match(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})", text)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+    return None
+
+
+def refresh_index(doc: Document) -> None:
+    """Met a jour les colonnes indexees et le texte de recherche normalise."""
+    f = doc.fields or {}
+    number = _first_value(f, "numero")
+    doc.doc_number = str(number)[:64] if number else None
+    doc.doc_date = parse_date(_first_value(f, "date_document", "date_facture", "date_debut"))
+    counterparty = _first_value(f, "emetteur", "fournisseur", "client", "partie_2", "partie_1", "organisme",
+                                "beneficiaire", "banque", "salarie")
+    if doc.direction == "vente":
+        counterparty = _first_value(f, "client") or counterparty
+    doc.counterparty = str(counterparty)[:255] if counterparty else None
+    amount = _first_value(f, "montant_ttc", "net_a_payer", "montant", "loyer", "salaire", "salaire_base", "solde_final")
+    try:
+        doc.amount_ttc = float(amount) if amount is not None else None
+    except (TypeError, ValueError):
+        doc.amount_ttc = None
+    doc.nif = _first_value(f, "nif_emetteur", "nif_client")
+    doc.expiry_date = parse_date(_first_value(f, "date_fin"))
+
+    def _flat(value) -> str:
+        if isinstance(value, list):
+            return " ".join(_flat(v) for v in value)
+        if isinstance(value, dict):
+            return " ".join(_flat(v) for v in value.values())
+        return "" if isinstance(value, bool) else str(value)
+
+    doc.search_text = normalize(" ".join(filter(None, [
+        doc.reference, doc.filename, category_label(doc.category), doc.subcategory or "",
+        " ".join(doc.tags or []), _flat(f), doc.ocr_text or "",
+    ])))
 
 
 def detect_mime(filename: str, content: bytes, declared: str | None) -> str:
@@ -192,6 +274,11 @@ def process_document(db: Session, tenant_id: str, document_id: str) -> Document:
                    "redressement": p.skew} for p in result.pages],
         "pdf_cherchable": result.searchable_format,
     }
+    fields = extract_fields(result.text, classification.category, doc.language)
+    doc.fields = fields
+    if doc.category == "facture":
+        doc.direction = invoice_direction(doc.fields, config)
+    refresh_index(doc)
     doc.error = None
 
     if result.searchable_pdf:
