@@ -61,3 +61,20 @@ def test_v1_database_is_migrated_without_data_loss(tmp_path: Path):
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.split() == ["2", "0", '["contrat_expire"]', "1", "1", "0006", "[]"]
 
+
+def test_enrichment_only_adds_missing_fields(client, tenant, invoice_pdf):
+    from app.database import SessionLocal
+    from app.models import Document
+
+    doc = tenant.upload("f.pdf", invoice_pdf).json()["data"]["acceptes"][0]
+    with SessionLocal() as db:  # simule un document v1 : peu de metadonnees, une valeur corrigee a la main
+        row = db.get(Document, doc["id"])
+        row.fields = {"numero": "FAC-CORRIGE", "montant_ttc": 202300.0}
+        sha = row.sha256
+        db.commit()
+    r = client.post("/api/v1/maintenance/enrich", headers=tenant.headers).json()["data"]
+    assert r["documents"] == 1 and r["champs"] >= 10
+    detail = tenant.get(doc["id"])
+    assert detail["metadonnees"]["numero"] == "FAC-CORRIGE"  # valeur existante conservee
+    assert detail["metadonnees"]["nif_emetteur"] == "001916012345678" and detail["sha256"] == sha
+    assert client.post("/api/v1/maintenance/enrich", headers=tenant.headers).json()["data"]["champs"] == 0

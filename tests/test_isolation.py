@@ -26,6 +26,7 @@ def test_two_tenants_never_see_each_other(client, make_tenant):
         r = client.request(method, path, headers=b.headers, json={} if method == "PATCH" else None)
         assert r.status_code == 404, (method, path, r.status_code)
 
+    assert client.get("/api/v1/stats", headers=b.headers).json()["data"]["total"] == 1
     assert client.get(f"/api/v1/documents/{doc_a['id']}", headers=a.headers).status_code == 200
 
 
