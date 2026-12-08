@@ -1,9 +1,19 @@
 """Serve the DocVault health contract."""
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
+
+from .database import init_db
 
 from .envelope import install_exception_handlers, ok
 
-app = FastAPI(title="DocVault")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="DocVault", lifespan=lifespan)
 install_exception_handlers(app)
 
 
