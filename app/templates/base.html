@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}" dir="{{ LANGUAGES[lang][1] }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2459d6">
+  <title>{% block title %}DocVault{% endblock %} · DocVault</title>
+  <link rel="icon" href="/static/img/favicon.svg" type="image/svg+xml">
+  <script src="/static/js/theme.js"></script>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="/static/js/app.js" defer></script>
+</head>
+<body class="{% block body_class %}app{% endblock %}">
+{% include "partials/icons.html" %}
+<script type="application/json" id="i18n">{{ js_messages(lang) | safe }}</script>
+{% block layout %}
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="Navigation">
+    <a class="brand" href="/ui">
+      <span class="brand-mark"><svg><use href="#i-logo"/></svg></span>
+      <span class="brand-text"><strong>DocVault</strong><small>{{ t("Gestion documentaire") }}</small></span>
+    </a>
+    <nav class="nav">
+      <a href="/ui/documents" class="{{ 'active' if active == 'documents' }}"><svg><use href="#i-folder"/></svg>{{ t("Documents") }}
+        {% if nav_counts and nav_counts.a_valider %}<span class="count" title="{{ t('À valider') }}">{{ nav_counts.a_valider }}</span>{% endif %}</a>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="user-card">
+        <span class="avatar">{{ (ctx.user_label or 'U')[:2] }}</span>
+        <span class="who"><strong title="{{ ctx.user_label }}">{{ ctx.user_label }}</strong>
+          <small><svg><use href="#i-shield"/></svg>{{ t(ROLE_LABELS.get(ctx.role, ctx.role)) }} · {{ ctx.id[:8] }}</small></span>
+        <a class="icon-btn" href="/ui/deconnexion" title="{{ t('Déconnexion') }}" aria-label="{{ t('Déconnexion') }}"><svg class="flip-rtl"><use href="#i-logout"/></svg></a>
+      </div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-toggle" data-toggle-sidebar aria-label="Menu"><svg><use href="#i-menu"/></svg></button>
+      <button class="search-trigger" type="button" data-open-palette>
+        <svg><use href="#i-search"/></svg><span>{{ t("Rechercher ou aller à…") }}</span><kbd>Ctrl K</kbd>
+      </button>
+      <div class="topbar-actions">
+        <button class="icon-btn" type="button" data-toggle-theme title="{{ t('Thème') }}" aria-label="{{ t('Thème') }}"><svg><use href="#i-moon"/></svg></button>
+        <details class="menu">
+          <summary class="icon-btn" title="{{ t('Langue') }}" aria-label="{{ t('Langue') }}"><svg><use href="#i-globe"/></svg></summary>
+          <div class="menu-panel">
+            {% for code, info in LANGUAGES.items() %}<a href="/ui/langue/{{ code }}" class="{{ 'on' if code == lang }}">{{ info[0] }}</a>{% endfor %}
+          </div>
+        </details>
+        <button class="icon-btn" type="button" data-open-shortcuts title="{{ t('Raccourcis clavier') }}" aria-label="{{ t('Raccourcis clavier') }}"><svg><use href="#i-keyboard"/></svg></button>
+      </div>
+    </header>
+    <main class="content" id="content">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+
+<dialog class="palette" id="palette" aria-label="{{ t('Rechercher') }}">
+  <div class="palette-input"><svg><use href="#i-search"/></svg>
+    <input type="text" id="palette-input" placeholder="{{ t('Tapez une recherche ou une commande… ex. « factures de baraka en mars 2026 »') }}" autocomplete="off">
+    <kbd>Esc</kbd></div>
+  <ul class="palette-list" id="palette-list" role="listbox">
+    <li data-href="/ui/documents" data-k="documents recherche"><svg><use href="#i-folder"/></svg>{{ t("Documents") }}<small>G L</small></li>
+    <li data-action="theme" data-k="theme sombre clair dark"><svg><use href="#i-moon"/></svg>{{ t("Changer de thème") }}</li>
+  </ul>
+  <div class="palette-hint"><span><kbd>↑</kbd> <kbd>↓</kbd> {{ t("naviguer") }}</span><span><kbd>Entrée</kbd> {{ t("ouvrir / rechercher") }}</span></div>
+</dialog>
+
+<dialog id="shortcuts" aria-labelledby="shortcuts-title">
+  <div class="dialog-head"><h2 id="shortcuts-title">{{ t("Raccourcis clavier") }}</h2>
+    <button class="icon-btn" data-close-dialog aria-label="{{ t('Fermer') }}"><svg><use href="#i-x"/></svg></button></div>
+  <div class="dialog-body shortcuts">
+    <span>{{ t("Rechercher / commandes") }}</span><span><kbd>Ctrl</kbd> <kbd>K</kbd> · <kbd>/</kbd></span>
+    <span>{{ t("Liste des documents") }}</span><span><kbd>G</kbd> <kbd>L</kbd></span>
+    <span>{{ t("Afficher cette aide") }}</span><span><kbd>?</kbd></span>
+  </div>
+</dialog>
+{% endblock %}
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <div class="dialog-head"><h2 id="confirm-title">{{ t("Confirmer") }}</h2></div>
+    <div class="dialog-body"><p id="confirm-message"></p>
+      <label class="field hidden" id="confirm-input-wrap"><span id="confirm-input-label"></span><input id="confirm-input" autocomplete="off"></label></div>
+    <div class="dialog-foot">
+      <button class="btn btn-secondary" value="cancel">{{ t("Annuler") }}</button>
+      <button class="btn btn-primary" value="ok" id="confirm-ok">{{ t("Confirmer") }}</button>
+    </div>
+  </form>
+</dialog>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

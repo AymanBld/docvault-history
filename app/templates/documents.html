@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ t("Documents") }}{% endblock %}
+{% block content %}
+<div class="page-head"><h1>{{ t("Documents") }}</h1></div>
+<form class="card filters" method="get" action="/ui/documents">
+  <label class="field"><span>{{ t("Rechercher") }}</span>
+    <input type="search" name="q" value="{{ query }}" placeholder="{{ t('Référence') }}"></label>
+  <button type="submit" class="btn btn-primary">{{ t("Rechercher") }}</button>
+</form>
+<section class="card card-flush section">
+  {% if items %}
+  <div class="table-wrap"><table class="table">
+    <thead><tr><th>{{ t("Référence") }}</th><th>{{ t("Fichier") }}</th><th>{{ t("Statut") }}</th><th>{{ t("Date") }}</th></tr></thead>
+    <tbody>
+      {% for doc in items %}
+      {% set label, color, icon = STATUS_LABELS[doc.status] %}
+      <tr><td><a class="ref" href="/api/v1/documents/{{ doc.id }}/file">{{ doc.reference }}</a></td>
+        <td>{{ doc.filename }}</td><td><span class="badge badge-{{ color }}"><svg><use href="#i-{{ icon }}"/></svg>{{ t(label) }}</span></td>
+        <td>{{ doc.created_at | datetime_fr }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <div class="empty-state"><p>{{ t("Aucun document") }}</p></div>
+  {% endif %}
+</section>
+{% endblock %}
